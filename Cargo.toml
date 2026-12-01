@@ -1,0 +1,15 @@
+[package]
+name = "system-dashboard"
+version = "0.2.0"
+edition = "2021"
+description = "Modernes Live-Systemdashboard für Linux mit Rust und egui (eframe)"
+
+[dependencies]
+eframe = "0.29"
+sysinfo = "0.33"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
