@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::time::Instant;
 
 use eframe::egui::{
@@ -9,29 +8,72 @@ use sysinfo::System;
 use crate::collector::{
     read_process_details, send_process_signal, CollectorHandle, ProcessDetails,
 };
+use crate::history::{accept_history_sample, History};
 use crate::model::{
     ellipsize, filter_and_sort_processes, filter_and_sort_vram_processes, format_bytes,
-    format_duration, format_rate, ProcessSortKey, Snapshot,
+    format_duration, format_rate, vram_percent, ProcessSortKey, Snapshot,
 };
 use crate::widgets::{
     arc_gauge, blend, card_frame, card_frame_min_height, pill_bar, search_icon, segmented_control,
-    sparkline_chart, status_pill, threshold_color, ThemeKind, ThemePalette,
+    sparkline_chart, status_pill, threshold_color, SparklineStyle, ThemeKind, ThemePalette,
 };
 
-const MAX_HISTORY_CAP: usize = 300;
 const MAX_PROCESS_ROWS: usize = 25;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum HistoryMode {
     CpuRam,
     GpuVram,
     Network,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum ProcessTab {
     Cpu,
     Vram,
+}
+
+const VIEW_SETTINGS_KEY: &str = "system-dashboard.view.v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ViewSettings {
+    theme: ThemeKind,
+    interval_secs: f32,
+    history_mode: HistoryMode,
+    history_minutes: u64,
+    process_tab: ProcessTab,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeKind::Obsidian,
+            interval_secs: 1.0,
+            history_mode: HistoryMode::CpuRam,
+            history_minutes: 1,
+            process_tab: ProcessTab::Cpu,
+        }
+    }
+}
+
+impl ViewSettings {
+    fn load(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut settings: Self = storage
+            .and_then(|s| eframe::get_value(s, VIEW_SETTINGS_KEY))
+            .unwrap_or_default();
+        if ![0.5, 1.0, 2.0, 5.0].contains(&settings.interval_secs) {
+            settings.interval_secs = 1.0;
+        }
+        if ![1, 5, 15].contains(&settings.history_minutes) {
+            settings.history_minutes = 1;
+        }
+        settings
+    }
+
+    fn store(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, VIEW_SETTINGS_KEY, self);
+    }
 }
 
 struct SelectedProcess {
@@ -48,7 +90,7 @@ pub struct DashboardApp {
     selected_interval: f32,
     theme_kind: ThemeKind,
     history_mode: HistoryMode,
-    history_len: usize,
+    history_minutes: u64,
     process_tab: ProcessTab,
     search_query: String,
     focus_search_next_frame: bool,
@@ -57,12 +99,8 @@ pub struct DashboardApp {
     vram_sort: (ProcessSortKey, bool),
     selected_process: Option<SelectedProcess>,
 
-    hist_cpu: VecDeque<f32>,
-    hist_ram: VecDeque<f32>,
-    hist_gpu: VecDeque<f32>,
-    hist_vram: VecDeque<f32>,
-    hist_net_down: VecDeque<f32>,
-    hist_net_up: VecDeque<f32>,
+    history: History,
+    resumed_at: Option<Instant>,
 
     host_label: String,
     os_label: String,
@@ -73,12 +111,13 @@ pub struct DashboardApp {
 
 impl DashboardApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let theme_kind = ThemeKind::Obsidian;
+        let settings = ViewSettings::load(cc.storage);
+        let theme_kind = settings.theme;
         let palette = ThemePalette::from_kind(theme_kind);
         configure_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx, &palette);
 
-        let collector = CollectorHandle::start(cc.egui_ctx.clone(), 1.0);
+        let collector = CollectorHandle::start(cc.egui_ctx.clone(), settings.interval_secs);
         let host = System::host_name().unwrap_or_else(|| "linux".to_string());
         let os = System::long_os_version()
             .or_else(System::name)
@@ -89,22 +128,18 @@ impl DashboardApp {
             collector,
             latest: None,
             paused: false,
-            selected_interval: 1.0,
+            selected_interval: settings.interval_secs,
             theme_kind,
-            history_mode: HistoryMode::CpuRam,
-            history_len: 60,
-            process_tab: ProcessTab::Cpu,
+            history_mode: settings.history_mode,
+            history_minutes: settings.history_minutes,
+            process_tab: settings.process_tab,
             search_query: String::new(),
             focus_search_next_frame: false,
             cpu_sort: (ProcessSortKey::Primary, true),
             vram_sort: (ProcessSortKey::Primary, true),
             selected_process: None,
-            hist_cpu: VecDeque::with_capacity(MAX_HISTORY_CAP),
-            hist_ram: VecDeque::with_capacity(MAX_HISTORY_CAP),
-            hist_gpu: VecDeque::with_capacity(MAX_HISTORY_CAP),
-            hist_vram: VecDeque::with_capacity(MAX_HISTORY_CAP),
-            hist_net_down: VecDeque::with_capacity(MAX_HISTORY_CAP),
-            hist_net_up: VecDeque::with_capacity(MAX_HISTORY_CAP),
+            history: History::default(),
+            resumed_at: None,
             host_label: format!("{host}  ·  {os}"),
             os_label: os,
             kernel_label: kernel,
@@ -121,25 +156,25 @@ impl DashboardApp {
             .latest
             .lock()
             .ok()
-            .and_then(|mut g| g.take());
+            .and_then(|mut slot| slot.take());
         if let Some(snap) = incoming {
-            push_hist(&mut self.hist_cpu, snap.cpu_total.clamp(0.0, 100.0));
-            push_hist(&mut self.hist_ram, snap.ram_percent.clamp(0.0, 100.0));
-            let (gpu_util, vram_pct) = match &snap.gpu {
-                Some(g) => {
-                    let vp = if g.vram_total > 0 {
-                        (g.vram_used as f64 / g.vram_total as f64 * 100.0) as f32
-                    } else {
-                        0.0
-                    };
-                    (g.utilization.clamp(0.0, 100.0), vp.clamp(0.0, 100.0))
-                }
-                None => (0.0, 0.0),
+            let Some(break_before) = accept_history_sample(&mut self.resumed_at, snap.measured_at)
+            else {
+                return;
             };
-            push_hist(&mut self.hist_gpu, gpu_util);
-            push_hist(&mut self.hist_vram, vram_pct);
-            push_hist(&mut self.hist_net_down, snap.net_down.max(0.0) as f32);
-            push_hist(&mut self.hist_net_up, snap.net_up.max(0.0) as f32);
+            let gpu = snap.gpu.as_ref();
+            self.history.push(
+                snap.measured_at,
+                [
+                    Some(snap.cpu_total.clamp(0.0, 100.0)),
+                    Some(snap.ram_percent.clamp(0.0, 100.0)),
+                    gpu.and_then(|g| g.utilization).map(|v| v.clamp(0.0, 100.0)),
+                    gpu.and_then(|g| vram_percent(g.vram_used, g.vram_total)),
+                    Some(snap.net_down.max(0.0) as f32),
+                    Some(snap.net_up.max(0.0) as f32),
+                ],
+                break_before,
+            );
             self.latest = Some(snap);
         }
     }
@@ -175,6 +210,9 @@ impl DashboardApp {
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
+        if !self.paused {
+            self.resumed_at = Some(Instant::now());
+        }
         self.collector.set_paused(self.paused);
     }
 
@@ -210,6 +248,21 @@ impl DashboardApp {
 }
 
 impl eframe::App for DashboardApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        ViewSettings {
+            theme: self.theme_kind,
+            interval_secs: self.selected_interval,
+            history_mode: self.history_mode,
+            history_minutes: self.history_minutes,
+            process_tab: self.process_tab,
+        }
+        .store(storage);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pull_snapshot();
         self.handle_shortcuts(ctx);
@@ -326,8 +379,8 @@ impl eframe::App for DashboardApp {
                 self.toast = None;
                 let footer_text = if self.latest.is_some() {
                     format!(
-                        "Intervall: {}s   ·   Verlauf: {} Punkte   ·   Leertaste: Pause   ·   / Suche   ·   1–3 Verlauf   ·   Klick: Prozess-Details",
-                        self.selected_interval, self.history_len
+                        "Intervall: {}s   ·   Verlauf: {} min   ·   Leertaste: Pause   ·   / Suche   ·   1–3 Verlauf   ·   Klick: Prozess-Details",
+                        self.selected_interval, self.history_minutes
                     )
                 } else {
                     "Live-Daten werden gesammelt …".to_string()
@@ -603,11 +656,9 @@ impl DashboardApp {
     }
 
     fn render_history_card(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let cur_mode = self.history_mode;
-        let cur_len = self.history_len;
-        let mut next_mode = cur_mode;
-        let mut next_len = cur_len;
-        let title = format!("LIVE-VERLAUF · {} MESSPUNKTE", cur_len);
+        let mut mode = self.history_mode;
+        let mut minutes = self.history_minutes;
+        let title = format!("LIVE-VERLAUF · LETZTE {minutes} MIN");
         card_frame(
             ui,
             p,
@@ -623,70 +674,60 @@ impl DashboardApp {
                         (HistoryMode::GpuVram, "GPU & VRAM"),
                         (HistoryMode::Network, "Netzwerk"),
                     ],
-                    &mut next_mode,
+                    &mut mode,
                     p.cyan,
                 );
                 ui.add_space(6.0);
                 segmented_control(
                     ui,
                     p,
-                    &[(60usize, "60"), (120usize, "120"), (300usize, "300")],
-                    &mut next_len,
+                    &[(1u64, "1 min"), (5, "5 min"), (15, "15 min")],
+                    &mut minutes,
                     p.purple,
                 );
             },
             |ui| {
-                let fmt_pct = |v: f32| format!("{v:.1} %");
-                let fmt_net = |v: f32| format_rate(v as f64);
-
-                let slice_tail = |buf: &VecDeque<f32>| -> Vec<f32> {
-                    let skip = buf.len().saturating_sub(cur_len);
-                    buf.iter().skip(skip).copied().collect()
+                let percent: fn(f32) -> String = |v| format!("{v:.1} %");
+                let rate: fn(f32) -> String = |v| format_rate(f64::from(v));
+                let group = match self.history_mode {
+                    HistoryMode::CpuRam => [
+                        (0, p.cyan, "CPU", false, percent),
+                        (1, p.green, "RAM", false, percent),
+                    ],
+                    HistoryMode::GpuVram => [
+                        (2, p.orange, "GPU", false, percent),
+                        (3, p.red, "VRAM", false, percent),
+                    ],
+                    HistoryMode::Network => [
+                        (4, p.cyan, "Download", true, rate),
+                        (5, p.green, "Upload", true, rate),
+                    ],
                 };
-
-                let (top_vals, top_col, top_lbl, top_auto, top_fmt): (
-                    Vec<f32>,
-                    Color32,
-                    &str,
-                    bool,
-                    fn(f32) -> String,
-                ) = match cur_mode {
-                    HistoryMode::CpuRam => (slice_tail(&self.hist_cpu), p.cyan, "CPU", false, fmt_pct),
-                    HistoryMode::GpuVram => (slice_tail(&self.hist_gpu), p.orange, "GPU", false, fmt_pct),
-                    HistoryMode::Network => (
-                        slice_tail(&self.hist_net_down),
-                        p.cyan,
-                        "Download",
-                        true,
-                        fmt_net,
-                    ),
-                };
-
-                let (bot_vals, bot_col, bot_lbl, bot_auto, bot_fmt): (
-                    Vec<f32>,
-                    Color32,
-                    &str,
-                    bool,
-                    fn(f32) -> String,
-                ) = match cur_mode {
-                    HistoryMode::CpuRam => (slice_tail(&self.hist_ram), p.green, "RAM", false, fmt_pct),
-                    HistoryMode::GpuVram => (slice_tail(&self.hist_vram), p.red, "VRAM", false, fmt_pct),
-                    HistoryMode::Network => (
-                        slice_tail(&self.hist_net_up),
-                        p.green,
-                        "Upload",
-                        true,
-                        fmt_net,
-                    ),
-                };
-
-                sparkline_chart(ui, p, &top_vals, top_col, top_lbl, top_auto, 65536.0, 66.0, top_fmt);
-                ui.add_space(6.0);
-                sparkline_chart(ui, p, &bot_vals, bot_col, bot_lbl, bot_auto, 65536.0, 66.0, bot_fmt);
+                for (i, (metric, color, label, auto, fmt)) in group.into_iter().enumerate() {
+                    if i != 0 {
+                        ui.add_space(6.0);
+                    }
+                    let series = self.history.series(metric, self.history_minutes);
+                    sparkline_chart(
+                        ui,
+                        p,
+                        &series,
+                        self.history_minutes,
+                        SparklineStyle {
+                            color,
+                            label,
+                            auto_scale: auto,
+                            formatter: fmt,
+                        },
+                    );
+                }
             },
         );
-        self.history_mode = next_mode;
-        self.history_len = next_len;
+        if self.history_mode != mode || self.history_minutes != minutes {
+            ui.ctx().request_repaint();
+        }
+        self.history_mode = mode;
+        self.history_minutes = minutes;
     }
 
     fn render_process_card(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
@@ -1076,10 +1117,10 @@ impl DashboardApp {
                     name: String,
                     mem_text: String,
                     pri_text: String,
-                    pri_pct: f32,
+                    pri_pct: Option<f32>,
                     pri_col: Color32,
                     sec_text: String,
-                    sec_pct: f32,
+                    sec_pct: Option<f32>,
                     sec_col: Color32,
                 }
 
@@ -1105,16 +1146,16 @@ impl DashboardApp {
                             name: pr.name,
                             mem_text: format_bytes(pr.memory_bytes),
                             pri_text: format!("{:.1} %", pr.cpu_percent),
-                            pri_pct: pr.cpu_percent,
+                            pri_pct: Some(pr.cpu_percent),
                             pri_col: col,
                             sec_text: format!("{:.1} %", pr.memory_percent),
-                            sec_pct: pr.memory_percent,
+                            sec_pct: Some(pr.memory_percent),
                             sec_col: p.green,
                         }
                     })
                     .collect(),
                     ProcessTab::Vram => {
-                        let total_vram = snap.gpu.as_ref().map(|g| g.vram_total).unwrap_or(0);
+                        let total_vram = snap.vram_process_capacity.unwrap_or(0);
                         filter_and_sort_vram_processes(
                             &snap.vram_processes,
                             &self.search_query,
@@ -1124,11 +1165,8 @@ impl DashboardApp {
                         .into_iter()
                         .take(MAX_PROCESS_ROWS)
                         .map(|pr| {
-                            let pct = if total_vram > 0 {
-                                (pr.vram_used as f64 / total_vram as f64 * 100.0) as f32
-                            } else {
-                                0.0
-                            };
+                            let (bytes, percent, pct) =
+                                process_vram_display(pr.vram_used, total_vram);
                             let mem_text = snap
                                 .processes
                                 .iter()
@@ -1139,10 +1177,10 @@ impl DashboardApp {
                                 pid: pr.pid,
                                 name: pr.name,
                                 mem_text,
-                                pri_text: format_bytes(pr.vram_used),
+                                pri_text: bytes,
                                 pri_pct: pct,
                                 pri_col: p.red,
-                                sec_text: format!("{pct:.1} %"),
+                                sec_text: percent,
                                 sec_pct: pct,
                                 sec_col: p.purple,
                             }
@@ -1231,7 +1269,17 @@ impl DashboardApp {
                         FontId::monospace(10.5),
                         row.pri_col,
                     );
-                    draw_mini_bar(&painter, p, row_pri_x - 64.0, r_rect.top() + 20.0, 64.0, row.pri_pct, row.pri_col);
+                    if let Some(percent) = row.pri_pct {
+                        draw_mini_bar(
+                            &painter,
+                            p,
+                            row_pri_x - 64.0,
+                            r_rect.top() + 20.0,
+                            64.0,
+                            percent,
+                            row.pri_col,
+                        );
+                    }
 
                     painter.text(
                         egui::Pos2::new(row_sec_x, r_rect.top() + 9.0),
@@ -1240,7 +1288,17 @@ impl DashboardApp {
                         FontId::monospace(10.5),
                         row.sec_col,
                     );
-                    draw_mini_bar(&painter, p, row_sec_x - 64.0, r_rect.top() + 20.0, 64.0, row.sec_pct, row.sec_col);
+                    if let Some(percent) = row.sec_pct {
+                        draw_mini_bar(
+                            &painter,
+                            p,
+                            row_sec_x - 64.0,
+                            r_rect.top() + 20.0,
+                            64.0,
+                            percent,
+                            row.sec_col,
+                        );
+                    }
 
                     if resp.clicked() {
                         out_action = Some(TableAction::Select(row.pid, row.name.clone()));
@@ -1349,88 +1407,105 @@ impl DashboardApp {
             .and_then(|s| s.gpu.as_ref())
             .filter(|g| g.temperature.unwrap_or(0.0) >= 85.0)
             .map(|_| p.red);
-        card_frame(ui, p, "GRAFIKKARTE", p.red, gpu_alert, |_| {}, |ui| {
-            if let Some(gpu) = snap.and_then(|s| s.gpu.as_ref()) {
-                let vram_pct = if gpu.vram_total > 0 {
-                    (gpu.vram_used as f64 / gpu.vram_total as f64 * 100.0) as f32
-                } else {
-                    0.0
-                };
-                ui.label(RichText::new(&gpu.name).size(12.0).strong().color(p.muted));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
+        card_frame(
+            ui,
+            p,
+            "GRAFIKKARTE",
+            p.red,
+            gpu_alert,
+            |_| {},
+            |ui| {
+                if let Some(gpu) = snap.and_then(|s| s.gpu.as_ref()) {
+                    let vram_pct = vram_percent(gpu.vram_used, gpu.vram_total);
+                    let vram_bytes = match (gpu.vram_used, gpu.vram_total) {
+                        (Some(used), total) if total > 0 => {
+                            format!("{} / {}", format_bytes(used), format_bytes(total))
+                        }
+                        (Some(used), _) => {
+                            format!("{} belegt · Kapazität unbekannt", format_bytes(used))
+                        }
+                        (None, _) => "Keine Messdaten".to_owned(),
+                    };
+                    ui.label(RichText::new(&gpu.name).size(12.0).strong().color(p.muted));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(vram_bytes)
+                                .size(15.0)
+                                .monospace()
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            match gpu.temperature {
+                                Some(t) => {
+                                    let col = if t >= 85.0 {
+                                        p.red
+                                    } else if t >= 70.0 {
+                                        p.orange
+                                    } else {
+                                        p.green
+                                    };
+                                    status_pill(ui, p, &format!("{t:.1} °C"), col);
+                                }
+                                None => {
+                                    ui.label(RichText::new("Temp. –").size(11.5).color(p.muted));
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(5.0);
+                    if let Some(value) = vram_pct {
+                        pill_bar(ui, p, value, p.red, 7.0, true);
+                    }
+                    ui.add_space(5.0);
+                    let shown = |value: Option<f32>| {
+                        value.map_or_else(|| "Keine Messdaten".to_owned(), |v| format!("{v:.1} %"))
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "{} / {}",
-                            format_bytes(gpu.vram_used),
-                            format_bytes(gpu.vram_total)
+                            "VRAM: {}    GPU: {}",
+                            shown(vram_pct),
+                            shown(gpu.utilization.map(|v| v.clamp(0.0, 100.0)))
                         ))
-                        .size(15.0)
-                        .monospace()
-                        .strong()
-                        .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        match gpu.temperature {
-                            Some(t) => {
-                                let col = if t >= 85.0 {
-                                    p.red
-                                } else if t >= 70.0 {
-                                    p.orange
-                                } else {
-                                    p.green
-                                };
-                                status_pill(ui, p, &format!("{t:.1} °C"), col);
-                            }
-                            None => {
-                                ui.label(RichText::new("Temp. –").size(11.5).color(p.muted));
-                            }
-                        }
-                    });
-                });
-                ui.add_space(5.0);
-                pill_bar(ui, p, vram_pct, p.red, 7.0, true);
-                ui.add_space(5.0);
-                ui.label(
-                    RichText::new(format!("VRAM: {vram_pct:.1} %    GPU: {:.0} %", gpu.utilization))
                         .size(11.0)
                         .color(p.muted),
-                );
-                let core_clk = gpu
-                    .core_clock_mhz
-                    .map(|v| format!("{v:.0} MHz"))
-                    .unwrap_or_else(|| "–".into());
-                let mem_clk = gpu
-                    .memory_clock_mhz
-                    .map(|v| format!("{v:.0} MHz"))
-                    .unwrap_or_else(|| "–".into());
-                let power = gpu
-                    .power_watts
-                    .map(|v| format!("{v:.1} W"))
-                    .unwrap_or_else(|| "–".into());
-                let fan = gpu
-                    .fan_rpm
-                    .map(|v| format!("{v:.0} RPM"))
-                    .unwrap_or_else(|| "–".into());
-                let volt = gpu
-                    .voltage_mv
-                    .map(|v| format!("{v:.0} mV"))
-                    .unwrap_or_else(|| "–".into());
-                ui.add_space(5.0);
-                compact_metric_row(
-                    ui,
-                    p,
-                    &[("GPU-TAKT", &core_clk), ("VRAM-TAKT", &mem_clk)],
-                );
-                ui.add_space(4.0);
-                compact_metric_row(
-                    ui,
-                    p,
-                    &[("LEISTUNG", &power), ("LÜFTER", &fan), ("SPANNUNG", &volt)],
-                );
-            } else {
-                ui.label(
-                    RichText::new("Keine kompatible GPU erkannt")
+                    );
+                    let core_clk = gpu
+                        .core_clock_mhz
+                        .map(|v| format!("{v:.0} MHz"))
+                        .unwrap_or_else(|| "–".into());
+                    let mem_clk = gpu
+                        .memory_clock_mhz
+                        .map(|v| format!("{v:.0} MHz"))
+                        .unwrap_or_else(|| "–".into());
+                    let power = gpu
+                        .power_watts
+                        .map(|v| format!("{v:.1} W"))
+                        .unwrap_or_else(|| "–".into());
+                    let fan = gpu
+                        .fan_rpm
+                        .map(|v| format!("{v:.0} RPM"))
+                        .unwrap_or_else(|| "–".into());
+                    let volt = gpu
+                        .voltage_mv
+                        .map(|v| format!("{v:.0} mV"))
+                        .unwrap_or_else(|| "–".into());
+                    ui.add_space(5.0);
+                    compact_metric_row(ui, p, &[("GPU-TAKT", &core_clk), ("VRAM-TAKT", &mem_clk)]);
+                    ui.add_space(4.0);
+                    compact_metric_row(
+                        ui,
+                        p,
+                        &[("LEISTUNG", &power), ("LÜFTER", &fan), ("SPANNUNG", &volt)],
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(if snap.is_none() {
+                            "Messdaten werden gesammelt …"
+                        } else {
+                            "Keine GPU-Messdaten verfügbar"
+                        })
                         .size(12.0)
                         .color(p.muted),
                 );
@@ -1596,6 +1671,12 @@ fn compact_metric_row(ui: &mut egui::Ui, p: &ThemePalette, items: &[(&str, &str)
     });
 }
 
+fn process_vram_display(used: u64, total: u64) -> (String, String, Option<f32>) {
+    let percent = (total > 0).then(|| (used as f64 / total as f64 * 100.0) as f32);
+    let label = percent.map_or_else(|| "–".to_owned(), |value| format!("{value:.1} %"));
+    (format_bytes(used), label, percent)
+}
+
 fn draw_mini_bar(
     painter: &egui::Painter,
     p: &ThemePalette,
@@ -1614,13 +1695,6 @@ fn draw_mini_bar(
         let fill = egui::Rect::from_min_size(egui::Pos2::new(x, y), Vec2::new(fw, h));
         painter.rect_filled(fill, Rounding::same(2.0), color);
     }
-}
-
-fn push_hist(buf: &mut VecDeque<f32>, val: f32) {
-    if buf.len() >= MAX_HISTORY_CAP {
-        buf.pop_front();
-    }
-    buf.push_back(val);
 }
 
 fn configure_fonts(ctx: &egui::Context) {
@@ -1660,4 +1734,81 @@ fn configure_style(ctx: &egui::Context, p: &ThemePalette) {
     visuals.widgets.active.bg_fill = p.card_hover;
     visuals.selection.bg_fill = blend(p.cyan, p.bg, 0.3);
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use eframe::Storage;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MemoryStorage(HashMap<String, String>);
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn view_settings_restore_and_validate() {
+        let settings = ViewSettings {
+            theme: ThemeKind::Nord,
+            interval_secs: 0.5,
+            history_mode: HistoryMode::Network,
+            history_minutes: 15,
+            process_tab: ProcessTab::Vram,
+        };
+        let mut storage = MemoryStorage::default();
+        settings.store(&mut storage);
+        let restored = ViewSettings::load(Some(&storage));
+        assert!(restored.theme == ThemeKind::Nord, "Nord erwartet");
+        assert_eq!(restored.interval_secs, 0.5);
+        assert!(restored.history_mode == HistoryMode::Network);
+        assert_eq!(restored.history_minutes, 15);
+        assert!(restored.process_tab == ProcessTab::Vram);
+    }
+
+    #[test]
+    fn view_settings_defaults_on_invalid_or_absent_storage() {
+        let mut storage = MemoryStorage::default();
+        let settings = ViewSettings {
+            interval_secs: 7.0,
+            history_minutes: 17,
+            ..ViewSettings::default()
+        };
+        settings.store(&mut storage);
+        for restored in [ViewSettings::load(Some(&storage)), ViewSettings::load(None)] {
+            assert_eq!(restored.interval_secs, 1.0);
+            assert_eq!(restored.history_minutes, 1);
+            assert!(restored.theme == ThemeKind::Obsidian);
+        }
+        storage.set_string(VIEW_SETTINGS_KEY, "unparseable{".to_owned());
+        assert_eq!(ViewSettings::load(Some(&storage)).interval_secs, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod vram_row_tests {
+    use super::*;
+
+    #[test]
+    fn process_vram_preserves_bytes_without_inventing_a_percentage() {
+        assert_eq!(
+            process_vram_display(1024, 0),
+            (format_bytes(1024), "–".into(), None)
+        );
+        assert_eq!(
+            process_vram_display(0, 4096),
+            (format_bytes(0), "0.0 %".into(), Some(0.0))
+        );
+        assert_eq!(
+            process_vram_display(1024, 4096),
+            (format_bytes(1024), "25.0 %".into(), Some(25.0))
+        );
+    }
 }

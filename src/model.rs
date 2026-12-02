@@ -14,8 +14,8 @@ pub struct DiskInfo {
 pub struct GpuInfo {
     pub name: String,
     pub vram_total: u64,
-    pub vram_used: u64,
-    pub utilization: f32,
+    pub vram_used: Option<u64>,
+    pub utilization: Option<f32>,
     pub temperature: Option<f32>,
     pub core_clock_mhz: Option<f32>,
     pub memory_clock_mhz: Option<f32>,
@@ -49,6 +49,7 @@ pub struct VramProcessInfo {
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub measured_at: std::time::Instant,
     pub cpu_total: f32,
     pub cpu_per_core: Vec<f32>,
     pub cpu_model: String,
@@ -70,6 +71,7 @@ pub struct Snapshot {
     pub net_total_up: u64,
     pub processes: Vec<ProcessInfo>,
     pub vram_processes: Vec<VramProcessInfo>,
+    pub vram_process_capacity: Option<u64>,
     pub uptime: u64,
 }
 
@@ -134,6 +136,13 @@ pub fn format_duration(seconds: u64) -> String {
         parts.push(format!("{minutes}m"));
     }
     parts.join(" ")
+}
+
+pub fn vram_percent(used: Option<u64>, total: u64) -> Option<f32> {
+    if total == 0 {
+        return None;
+    }
+    Some((used? as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
 }
 
 pub fn compute_sparkline_scale(values: &[f32], auto_scale: bool, min_scale: f32) -> f32 {
@@ -237,6 +246,15 @@ pub fn filter_and_sort_vram_processes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_percent_requires_used_and_capacity() {
+        assert_eq!(vram_percent(None, 100), None);
+        assert_eq!(vram_percent(Some(0), 0), None);
+        assert_eq!(vram_percent(Some(0), 100), Some(0.0));
+        assert_eq!(vram_percent(Some(25), 100), Some(25.0));
+        assert_eq!(vram_percent(Some(110), 100), Some(100.0));
+    }
 
     #[test]
     fn test_format_bytes_and_rate() {

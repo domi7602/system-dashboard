@@ -1,5 +1,6 @@
 mod app;
 mod collector;
+mod history;
 mod model;
 mod widgets;
 
@@ -30,6 +31,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
 

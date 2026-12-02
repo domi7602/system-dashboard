@@ -5,7 +5,8 @@ edition = "2021"
 description = "Modernes Live-Systemdashboard für Linux mit Rust und egui (eframe)"
 
 [dependencies]
-eframe = "0.29"
+eframe = { version = "0.29", features = ["persistence"] }
+serde = { version = "1", features = ["derive"] }
 sysinfo = "0.33"
 image = { version = "0.25", default-features = false, features = ["png"] }
 

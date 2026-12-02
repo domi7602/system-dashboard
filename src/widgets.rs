@@ -1,10 +1,11 @@
 use eframe::egui::{
-    self, Color32, FontId, Mesh, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui, Vec2,
+    self, Color32, FontId, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui, Vec2,
 };
 
+use crate::history::HistoryPoint;
 use crate::model::compute_sparkline_scale;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ThemeKind {
     Obsidian,
     Nord,
@@ -336,149 +337,135 @@ pub fn search_icon(ui: &mut Ui, color: Color32) {
     painter.line_segment([start, end], Stroke::new(1.5_f32, color));
 }
 
+pub struct SparklineStyle {
+    pub color: Color32,
+    pub label: &'static str,
+    pub auto_scale: bool,
+    pub formatter: fn(f32) -> String,
+}
+
 pub fn sparkline_chart(
     ui: &mut Ui,
     p: &ThemePalette,
-    values: &[f32],
-    color: Color32,
-    label: &str,
-    auto_scale: bool,
-    min_scale: f32,
-    height: f32,
-    formatter: fn(f32) -> String,
+    series: &[HistoryPoint],
+    minutes: u64,
+    style: SparklineStyle,
 ) -> Response {
-    let width = ui.available_width().max(120.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let SparklineStyle {
+        color,
+        label,
+        auto_scale,
+        formatter,
+    } = style;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(120.0), 78.0),
+        Sense::hover(),
+    );
     let painter = ui.painter_at(rect);
-
     painter.rect_filled(rect, Rounding::same(8.0), blend(p.card_alt, p.card, 0.45));
     painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, p.border));
-
-    let pad_x = 10.0;
-    let top_pad = 26.0;
-    let bottom_pad = 7.0;
-    let plot_h = (rect.height() - top_pad - bottom_pad).max(20.0);
-    let plot_w = (rect.width() - 2.0 * pad_x).max(20.0);
-
-    let scale = compute_sparkline_scale(values, auto_scale, min_scale);
-
-    let latest_text = values
+    let left = rect.left() + 10.0;
+    let right = rect.right() - 10.0;
+    let top = rect.top() + 29.0;
+    let bottom = rect.bottom() - 18.0;
+    let values: Vec<_> = series.iter().filter_map(|point| point.value).collect();
+    let scale = compute_sparkline_scale(&values, auto_scale, 65536.0);
+    let latest = series
         .last()
-        .map(|&v| formatter(v))
-        .unwrap_or_else(|| "–".to_string());
-    painter.circle_filled(Pos2::new(rect.left() + pad_x + 3.0, rect.top() + 13.0), 3.5, color);
+        .and_then(|point| point.value)
+        .map_or_else(|| "–".to_owned(), formatter);
+    let font = FontId::proportional(10.0);
     painter.text(
-        Pos2::new(rect.left() + pad_x + 12.0, rect.top() + 13.0),
+        Pos2::new(left, rect.top() + 9.0),
         egui::Align2::LEFT_CENTER,
-        format!("{label}   {latest_text}"),
+        format!("{label}   {latest}"),
         FontId::proportional(11.5),
         color,
     );
-
-    let right_label = if !values.is_empty() {
-        let avg = values.iter().sum::<f32>() / values.len() as f32;
-        let peak = values.iter().copied().fold(0.0_f32, f32::max);
-        if auto_scale {
-            format!("Ø {}  ·  Peak {}  ·  Skala {}", formatter(avg), formatter(peak), formatter(scale))
-        } else {
-            format!("Ø {}  ·  Peak {}  ·  100 %", formatter(avg), formatter(peak))
-        }
-    } else if auto_scale {
-        format!("Skala {}", formatter(scale))
+    let stats = if values.is_empty() {
+        "Keine Messdaten".to_owned()
     } else {
-        "100 %".to_string()
+        let avg = (values.iter().map(|v| f64::from(*v)).sum::<f64>() / values.len() as f64) as f32;
+        let peak = values.iter().copied().fold(0.0, f32::max);
+        format!(
+            "Ø {}  ·  Peak {}  ·  Skala {}",
+            formatter(avg),
+            formatter(peak),
+            formatter(scale)
+        )
     };
     painter.text(
-        Pos2::new(rect.right() - pad_x, rect.top() + 13.0),
-        egui::Align2::RIGHT_CENTER,
-        right_label,
-        FontId::proportional(10.0),
+        Pos2::new(left, rect.top() + 22.0),
+        egui::Align2::LEFT_CENTER,
+        stats,
+        font.clone(),
         p.muted,
     );
-
-    for frac in [0.25_f32, 0.5, 0.75] {
-        let y = rect.top() + top_pad + plot_h * frac;
-        painter.add(Shape::dashed_line(
-            &[
-                Pos2::new(rect.left() + pad_x, y),
-                Pos2::new(rect.right() - pad_x, y),
-            ],
+    for y in [top, (top + bottom) / 2.0, bottom] {
+        painter.line_segment(
+            [Pos2::new(left, y), Pos2::new(right, y)],
             Stroke::new(1.0_f32, p.border),
-            3.0,
-            5.0,
-        ));
+        );
     }
-
-    if values.len() < 2 {
-        return response;
+    for (x, align, text) in [
+        (left, egui::Align2::LEFT_CENTER, format!("−{minutes} min")),
+        (
+            right,
+            egui::Align2::RIGHT_CENTER,
+            "Letzte Messung".to_owned(),
+        ),
+    ] {
+        painter.text(
+            Pos2::new(x, rect.bottom() - 8.0),
+            align,
+            text,
+            font.clone(),
+            p.muted,
+        );
     }
-
-    let count = values.len();
-    let base_y = rect.bottom() - bottom_pad;
-    let points: Vec<Pos2> = values
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| {
-            let x = rect.left() + pad_x + plot_w * (i as f32 / (count - 1) as f32);
-            let clamped = val.clamp(0.0, scale);
-            let y = base_y - plot_h * (clamped / scale);
-            Pos2::new(x, y)
-        })
-        .collect();
-
-    let top_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
-    let bot_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 4);
-    let mut mesh = Mesh::default();
-    for (i, &pt) in points.iter().enumerate() {
-        let idx = (i * 2) as u32;
-        mesh.colored_vertex(pt, top_fill);
-        mesh.colored_vertex(Pos2::new(pt.x, base_y), bot_fill);
-        if i + 1 < points.len() {
-            mesh.add_triangle(idx, idx + 1, idx + 2);
-            mesh.add_triangle(idx + 1, idx + 3, idx + 2);
+    let position = |point: &HistoryPoint, value: f32| {
+        Pos2::new(
+            left + (right - left) * point.fraction,
+            bottom - (bottom - top) * (value.clamp(0.0, scale) / scale),
+        )
+    };
+    for run in history_runs(series) {
+        let positions: Vec<_> = run
+            .iter()
+            .filter_map(|pt| pt.value.map(|v| position(pt, v)))
+            .collect();
+        match positions.as_slice() {
+            [pt] => {
+                painter.circle_filled(*pt, 2.0, color);
+            }
+            [_, _, ..] => {
+                painter.add(Shape::line(positions, Stroke::new(2.0_f32, color)));
+            }
+            [] => {}
         }
     }
-    painter.add(Shape::mesh(mesh));
-    painter.add(Shape::line(points.clone(), Stroke::new(2.0_f32, color)));
-
-    if let Some(hover_pos) = response.hover_pos() {
-        if rect.contains(hover_pos) {
-            let rel = ((hover_pos.x - (rect.left() + pad_x)) / plot_w).clamp(0.0, 1.0);
-            let idx = (rel * (count - 1) as f32).round() as usize;
-            if let Some(&pt) = points.get(idx) {
-                let val = values[idx];
-                painter.add(Shape::dashed_line(
-                    &[
-                        Pos2::new(pt.x, rect.top() + top_pad),
-                        Pos2::new(pt.x, base_y),
-                    ],
+    if let Some(mouse) = response.hover_pos().filter(|m| m.y >= top && m.y <= bottom) {
+        let fraction = (mouse.x - left) / (right - left);
+        if let Some(nearest) = series.iter().min_by(|a, b| {
+            (a.fraction - fraction)
+                .abs()
+                .total_cmp(&(b.fraction - fraction).abs())
+        }) {
+            if let Some(value) = nearest
+                .value
+                .filter(|_| (nearest.fraction - fraction).abs() * (right - left) <= 8.0)
+            {
+                let point = position(nearest, value);
+                painter.line_segment(
+                    [Pos2::new(point.x, top), Pos2::new(point.x, bottom)],
                     Stroke::new(1.0_f32, p.border_light),
-                    2.0,
-                    3.0,
-                ));
-                painter.circle_filled(pt, 4.5, color);
-                painter.circle_stroke(pt, 4.5, Stroke::new(1.5_f32, p.text));
-
-                let tip_text = formatter(val);
-                let tip_w = (tip_text.len() as f32 * 6.8 + 14.0).max(54.0);
-                let tip_h = 20.0;
-                let tip_x = (pt.x - tip_w / 2.0)
-                    .clamp(rect.left() + pad_x, rect.right() - pad_x - tip_w);
-                let tip_y = (pt.y - tip_h - 8.0).max(rect.top() + top_pad + 2.0);
-                let tip_rect = Rect::from_min_size(Pos2::new(tip_x, tip_y), Vec2::new(tip_w, tip_h));
-                painter.rect_filled(tip_rect, Rounding::same(5.0), p.card_hover);
-                painter.rect_stroke(tip_rect, Rounding::same(5.0), Stroke::new(1.0_f32, color));
-                painter.text(
-                    tip_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    tip_text,
-                    FontId::monospace(10.5),
-                    p.text,
                 );
+                painter.circle_filled(point, 3.5, color);
+                let age = ((1.0 - nearest.fraction) * (minutes * 60) as f32).round() as u64;
+                return response.on_hover_text(format!("{} · vor {age} s", formatter(value)));
             }
         }
     }
-
     response
 }
 
@@ -493,4 +480,63 @@ pub fn status_pill(ui: &mut Ui, p: &ThemePalette, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(11.0).strong().color(color));
         });
+}
+
+fn history_runs(series: &[HistoryPoint]) -> Vec<&[HistoryPoint]> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for (i, p) in series.iter().enumerate() {
+        if p.value.is_none() || p.break_before {
+            if start < i {
+                runs.push(&series[start..i]);
+            }
+            start = if p.value.is_none() { i + 1 } else { i };
+        }
+    }
+    if start < series.len() {
+        runs.push(&series[start..]);
+    }
+    runs
+}
+
+#[cfg(test)]
+mod sparkline_tests {
+    use super::*;
+
+    #[test]
+    fn sparkline_breaks_at_missing_values_and_pause() {
+        let series = [
+            HistoryPoint {
+                fraction: 0.2,
+                value: Some(0.0),
+                break_before: false,
+            },
+            HistoryPoint {
+                fraction: 0.3,
+                value: None,
+                break_before: false,
+            },
+            HistoryPoint {
+                fraction: 0.4,
+                value: Some(20.0),
+                break_before: false,
+            },
+            HistoryPoint {
+                fraction: 0.7,
+                value: Some(30.0),
+                break_before: true,
+            },
+            HistoryPoint {
+                fraction: 1.0,
+                value: Some(35.0),
+                break_before: false,
+            },
+        ];
+        let runs = history_runs(&series);
+        assert_eq!(
+            runs.iter().map(|r| r.len()).collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(runs[0][0].value, Some(0.0));
+    }
 }

@@ -86,6 +86,44 @@ impl Drop for CollectorHandle {
     }
 }
 
+#[derive(Default)]
+struct NvidiaQueryState {
+    disabled: bool,
+}
+
+impl NvidiaQueryState {
+    fn observe_telemetry<T>(&mut self, result: std::io::Result<Option<T>>) -> Option<T> {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            self.disabled = true;
+        }
+        result.ok().flatten()
+    }
+
+    fn can_query(&self) -> bool {
+        !self.disabled
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuSource {
+    Drm,
+    Nvidia,
+}
+
+struct GpuReading {
+    source: GpuSource,
+    info: GpuInfo,
+    process_capacity: Option<u64>,
+}
+
+fn process_capacity(gpu: Option<(GpuSource, Option<u64>)>, source: GpuSource) -> Option<u64> {
+    gpu.filter(|(gpu_source, _)| *gpu_source == source)
+        .and_then(|(_, capacity)| capacity)
+}
+
 struct LinuxCollector {
     sys: System,
     disks: Disks,
@@ -95,7 +133,7 @@ struct LinuxCollector {
     last_disk_sectors: Option<(u64, u64)>,
     gpu_name_cache: HashMap<PathBuf, String>,
     cpu_model_cache: String,
-    has_nvidia: Option<bool>,
+    nvidia: NvidiaQueryState,
 }
 
 impl LinuxCollector {
@@ -117,7 +155,7 @@ impl LinuxCollector {
             last_disk_sectors,
             gpu_name_cache: HashMap::new(),
             cpu_model_cache,
-            has_nvidia: None,
+            nvidia: NvidiaQueryState::default(),
         }
     }
 
@@ -199,9 +237,15 @@ impl LinuxCollector {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let vram_processes = self.read_vram_processes();
+        let (vram_processes, process_source) =
+            self.read_vram_processes(gpu.as_ref().map(|g| g.source));
+        let vram_process_capacity = process_capacity(
+            gpu.as_ref().map(|g| (g.source, g.process_capacity)),
+            process_source,
+        );
 
         Snapshot {
+            measured_at: now,
             cpu_total,
             cpu_per_core,
             cpu_model: self.cpu_model_cache.clone(),
@@ -215,7 +259,7 @@ impl LinuxCollector {
             disks,
             disk_read_rate,
             disk_write_rate,
-            gpu,
+            gpu: gpu.map(|g| g.info),
             temperatures,
             net_down,
             net_up,
@@ -223,6 +267,7 @@ impl LinuxCollector {
             net_total_up,
             processes,
             vram_processes,
+            vram_process_capacity,
             uptime: System::uptime(),
         }
     }
@@ -241,20 +286,16 @@ impl LinuxCollector {
         rates
     }
 
-    fn read_gpu(&mut self) -> Option<GpuInfo> {
-        if self.has_nvidia != Some(false) {
-            if let Some(gpu) = read_nvidia_gpu() {
-                self.has_nvidia = Some(true);
+    fn read_gpu(&mut self) -> Option<GpuReading> {
+        if self.nvidia.can_query() {
+            if let Some(gpu) = self.nvidia.observe_telemetry(read_nvidia_gpu()) {
                 return Some(gpu);
-            }
-            if self.has_nvidia.is_none() {
-                self.has_nvidia = Some(false);
             }
         }
         self.read_drm_gpu(Path::new("/sys/class/drm"))
     }
 
-    fn read_drm_gpu(&mut self, drm_root: &Path) -> Option<GpuInfo> {
+    fn read_drm_gpu(&mut self, drm_root: &Path) -> Option<GpuReading> {
         let entries = fs::read_dir(drm_root).ok()?;
         let mut candidates: Vec<(u64, u32, PathBuf)> = Vec::new();
 
@@ -276,9 +317,15 @@ impl LinuxCollector {
         // Dedizierte GPU mit größtem VRAM bevorzugen; bei Gleichstand niedrigster Card-Index.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
+        let single_gpu = candidates.len() == 1;
         let (vram_total, _card_idx, device_path) = candidates.into_iter().next()?;
-        let vram_used = read_sysfs_number(&device_path.join("mem_info_vram_used")).unwrap_or(0.0) as u64;
-        let utilization = read_sysfs_number(&device_path.join("gpu_busy_percent")).unwrap_or(0.0) as f32;
+        let vram_used = read_sysfs_number(&device_path.join("mem_info_vram_used"))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n as u64);
+        let utilization = read_sysfs_number(&device_path.join("gpu_busy_percent"))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite());
         let temperature = read_sysfs_number(&device_path.join("temp1_input"))
             .or_else(|| read_hwmon_number(&device_path, "temp1_input"))
             .map(|v| (v / 1000.0) as f32);
@@ -300,17 +347,21 @@ impl LinuxCollector {
         let fan_rpm = read_hwmon_number(&device_path, "fan1_input").map(|v| v as f32);
         let voltage_mv = read_hwmon_number(&device_path, "in0_input").map(|v| v as f32);
 
-        Some(GpuInfo {
-            name,
-            vram_total,
-            vram_used,
-            utilization,
-            temperature,
-            core_clock_mhz,
-            memory_clock_mhz,
-            power_watts,
-            fan_rpm,
-            voltage_mv,
+        Some(GpuReading {
+            source: GpuSource::Drm,
+            process_capacity: (single_gpu && vendor == "0x1002").then_some(vram_total),
+            info: GpuInfo {
+                name,
+                vram_total,
+                vram_used,
+                utilization,
+                temperature,
+                core_clock_mhz,
+                memory_clock_mhz,
+                power_watts,
+                fan_rpm,
+                voltage_mv,
+            },
         })
     }
 
@@ -400,13 +451,18 @@ impl LinuxCollector {
         resolved
     }
 
-    fn read_vram_processes(&self) -> Vec<VramProcessInfo> {
-        if self.has_nvidia == Some(true) {
+    fn read_vram_processes(
+        &self,
+        displayed_source: Option<GpuSource>,
+    ) -> (Vec<VramProcessInfo>, GpuSource) {
+        if self.nvidia.can_query() {
             if let Some(list) = read_nvidia_vram_processes(&self.sys) {
-                return list;
+                if !list.is_empty() || displayed_source == Some(GpuSource::Nvidia) {
+                    return (list, GpuSource::Nvidia);
+                }
             }
         }
-        read_amd_vram_fdinfo(Path::new("/proc"))
+        (read_amd_vram_fdinfo(Path::new("/proc")), GpuSource::Drm)
     }
 }
 
@@ -544,37 +600,58 @@ fn read_active_clock(path: &Path) -> Option<f64> {
     None
 }
 
-fn read_nvidia_gpu() -> Option<GpuInfo> {
+fn read_nvidia_gpu() -> std::io::Result<Option<GpuReading>> {
     let out = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,clocks.gr,clocks.mem,power.draw",
             "--format=csv,noheader,nounits",
         ])
-        .output()
-        .ok()?;
+        .output()?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout.lines().next()?;
-    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    if parts.len() < 5 {
+    let mut rows = stdout.lines().filter(|line| !line.trim().is_empty());
+    let single_gpu = rows.clone().count() == 1;
+    Ok(rows.find_map(parse_nvidia_gpu_line).map(|info| GpuReading {
+        source: GpuSource::Nvidia,
+        process_capacity: (single_gpu && info.vram_total > 0).then_some(info.vram_total),
+        info,
+    }))
+}
+
+fn parse_nvidia_gpu_line(line: &str) -> Option<GpuInfo> {
+    let parts: Vec<_> = line.split(',').map(str::trim).collect();
+    if parts.len() < 5 || parts[0].is_empty() {
         return None;
     }
-    let total_mib = parts[1].parse::<u64>().ok()?;
-    let used_mib = parts[2].parse::<u64>().ok()?;
-    Some(GpuInfo {
-        name: parts[0].to_string(),
-        vram_total: total_mib * 1024 * 1024,
-        vram_used: used_mib * 1024 * 1024,
-        utilization: parse_optional_f32(parts[3]).unwrap_or(0.0),
-        temperature: parse_optional_f32(parts[4]),
-        core_clock_mhz: parts.get(5).and_then(|s| parse_optional_f32(s)),
-        memory_clock_mhz: parts.get(6).and_then(|s| parse_optional_f32(s)),
-        power_watts: parts.get(7).and_then(|s| parse_optional_f32(s)),
+    let mib = |i: usize| parts[i].parse::<u64>().ok()?.checked_mul(1024 * 1024);
+    let finite = |i: usize| {
+        parts
+            .get(i)
+            .and_then(|s| parse_optional_f32(s))
+            .filter(|n| n.is_finite())
+    };
+    let gpu = GpuInfo {
+        name: parts[0].to_owned(),
+        vram_total: mib(1).unwrap_or(0), // intern: 0 = keine positive Kapazität
+        vram_used: mib(2),
+        utilization: finite(3).filter(|n| *n >= 0.0),
+        temperature: finite(4),
+        core_clock_mhz: finite(5),
+        memory_clock_mhz: finite(6),
+        power_watts: finite(7),
         fan_rpm: None,
         voltage_mv: None,
-    })
+    };
+    (gpu.vram_total > 0
+        || gpu.vram_used.is_some()
+        || gpu.utilization.is_some()
+        || gpu.temperature.is_some()
+        || gpu.core_clock_mhz.is_some()
+        || gpu.memory_clock_mhz.is_some()
+        || gpu.power_watts.is_some())
+    .then_some(gpu)
 }
 
 fn read_nvidia_vram_processes(sys: &System) -> Option<Vec<VramProcessInfo>> {
@@ -912,6 +989,63 @@ pub fn send_process_signal(pid: u32, force_kill: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_process_query_stays_enabled_when_telemetry_is_missing() {
+        let mut available = NvidiaQueryState::default();
+        let reading = Ok(parse_nvidia_gpu_line("Test GPU, N/A, N/A, N/A, N/A"));
+        assert!(available.observe_telemetry(reading).is_none());
+        assert!(available.can_query());
+        assert!(available
+            .observe_telemetry::<GpuInfo>(Err(std::io::ErrorKind::NotFound.into()))
+            .is_none());
+        assert!(!available.can_query());
+    }
+
+    #[test]
+    fn process_capacity_requires_a_matching_single_gpu_source() {
+        assert_eq!(
+            process_capacity(Some((GpuSource::Drm, Some(8192))), GpuSource::Nvidia),
+            None
+        );
+        assert_eq!(
+            process_capacity(Some((GpuSource::Nvidia, Some(16384))), GpuSource::Drm),
+            None
+        );
+        assert_eq!(
+            process_capacity(Some((GpuSource::Nvidia, Some(16384))), GpuSource::Nvidia),
+            Some(16384)
+        );
+        assert_eq!(
+            process_capacity(Some((GpuSource::Nvidia, None)), GpuSource::Nvidia),
+            None
+        );
+        assert_eq!(process_capacity(None, GpuSource::Nvidia), None);
+    }
+
+    #[test]
+    fn nvidia_without_telemetry_allows_drm_fallback() {
+        assert!(parse_nvidia_gpu_line("Test GPU, N/A, N/A, N/A, N/A, N/A, N/A, N/A").is_none());
+        assert!(parse_nvidia_gpu_line("Test GPU, 0, N/A, NaN, NaN, NaN, N/A, NaN").is_none());
+        assert!(parse_nvidia_gpu_line("Test GPU, N/A, 0, 0, N/A").is_some());
+    }
+
+    #[test]
+    fn nvidia_missing_metrics_are_not_zero() {
+        let missing = parse_nvidia_gpu_line("Test GPU, 1024, N/A, [N/A], 42").unwrap();
+        assert_eq!(missing.vram_used, None);
+        assert_eq!(missing.utilization, None);
+        let zero = parse_nvidia_gpu_line("Test GPU, 1024, 0, 0, 42").unwrap();
+        assert_eq!(zero.vram_used, Some(0));
+        assert_eq!(zero.utilization, Some(0.0));
+        assert_eq!(zero.vram_total, 1024 * 1024 * 1024);
+        assert_eq!(
+            parse_nvidia_gpu_line("Test GPU, 0, 0, NaN, 42")
+                .unwrap()
+                .utilization,
+            None
+        );
+    }
 
     #[test]
     fn test_parse_fdinfo_vram_units() {
