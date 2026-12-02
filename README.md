@@ -8,10 +8,11 @@
 
 - **CPU & Arbeitsspeicher**: 240°-Gauges, Auslastung pro logischem Kern, RAM und Swap
 - **GPU & VRAM**: AMD (`sysfs`) und NVIDIA (`nvidia-smi`) inkl. Takt, Leistungsaufnahme, Lüfter und Spannung
-- **Live-Verlauf**: CPU, RAM, GPU, VRAM und Netzwerk mit wählbarer Historie (`60` / `120` / `300` Messpunkte), Durchschnitt, Peak und Hover-Fadenkreuz
+- **Live-Verlauf**: CPU, RAM, GPU, VRAM und Netzwerk für die letzten 1, 5 oder 15 Minuten, mit Zeitachse, Durchschnitt, Peak und Hover-Anzeige. Fehlende GPU-/VRAM-Werte erscheinen als Lücke, nicht als Null.
 - **Prozessliste**: CPU- und VRAM-Tab, Live-Filter, sortierbare Spalten, Details, `PID kopieren` sowie `SIGTERM`/`SIGKILL`
 - **Festplatten & Netzwerk**: Partitionsbelegung, Disk-I/O und Download-/Upload-Raten
 - **Themes & Alerts**: Obsidian, Nord und Light sowie Warnungen bei hoher Auslastung oder Temperatur
+- **Ansicht merken**: Theme, Messintervall, Diagrammgruppe, Zeitfenster und Prozess-Tab werden beim Neustart wiederhergestellt.
 
 ## Starten
 
