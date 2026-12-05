@@ -28,6 +28,18 @@ cd system-dashboard
 cargo run --release
 ```
 
+## Als Benutzer-App installieren
+
+```bash
+cargo build --release
+install -Dm755 target/release/system-dashboard "$HOME/.local/bin/system-dashboard"
+install -Dm644 assets/icon.png "$HOME/.local/share/icons/hicolor/256x256/apps/system-dashboard.png"
+install -Dm644 system-dashboard.desktop "$HOME/.local/share/applications/system-dashboard.desktop"
+update-desktop-database "$HOME/.local/share/applications"
+```
+
+Danach ist das Dashboard im Anwendungsmenü und über `system-dashboard` startbar.
+
 ## Voraussetzungen
 
 - Linux-Desktop (X11 oder Wayland mit OpenGL)

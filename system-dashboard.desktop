@@ -2,8 +2,9 @@
 Type=Application
 Name=Linux System Dashboard
 Comment=Live-Dashboard für CPU, RAM, GPU, VRAM, Temperaturen und Prozesse
-Exec=/home/dominik/system-dashboard/run.sh
-Icon=/home/dominik/system-dashboard/assets/icon.png
+Exec=system-dashboard
+TryExec=system-dashboard
+Icon=system-dashboard
 Terminal=false
 Categories=System;Monitor;
 StartupNotify=true
