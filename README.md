@@ -14,6 +14,10 @@
 - **Themes & Alerts**: Obsidian, Nord und Light sowie Warnungen bei hoher Auslastung oder Temperatur
 - **Ansicht merken**: Theme, Messintervall, Diagrammgruppe, Zeitfenster und Prozess-Tab werden beim Neustart wiederhergestellt.
 
+## Was zeigt das Dashboard?
+
+Das Dashboard dient zur laufenden Beobachtung des eigenen Linux-Rechners, etwa beim Spielen, Entwickeln oder bei GPU-intensiven Aufgaben. Es verwendet lokale Systemdaten; welche Sensoren verfügbar sind, hängt von Hardware, Treiber und Berechtigungen ab. Fehlende Messwerte sind nicht mit einer tatsächlichen Auslastung von null gleichzusetzen.
+
 ## Starten
 
 ```bash
@@ -50,6 +54,19 @@ Danach ist das Dashboard im Anwendungsmenü und über `system-dashboard` startba
 ```bash
 cargo test
 ```
+
+## Projektstruktur
+
+- [src/](src/): Rust-Anwendung mit egui/eframe.
+- [tests/](tests/): vorhandene Tests.
+- [assets/](assets/): Anwendungsressourcen.
+- [system_dashboard.py](system_dashboard.py): zusätzlich vorhandene Python-Implementierung; nicht der Einstiegspunkt des Rust-Startskripts.
+
+Nach Quellcodeänderungen `cargo build --release` ausführen, da das Startskript eine vorhandene Binary wiederverwendet.
+
+## Fehlerbehebung und Sicherheit
+
+Fehlende GPU-Werte: Prüfe auf AMD-Systemen die Verfügbarkeit der sysfs-Sensoren und auf NVIDIA-Systemen, ob `nvidia-smi` funktioniert. Nicht jeder Treiber liefert alle Messgrößen. Die Prozessverwaltung kann laufende Anwendungen beenden; zuerst reguläres Beenden (SIGTERM) versuchen, SIGKILL nur wenn nötig. Ungespeicherte Daten können verloren gehen.
 
 ## Tastenkürzel
 
