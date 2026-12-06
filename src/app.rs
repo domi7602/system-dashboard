@@ -1697,9 +1697,16 @@ fn draw_mini_bar(
     }
 }
 
+fn read_first_font(candidates: &[&str]) -> Option<Vec<u8>> {
+    candidates.iter().find_map(|path| std::fs::read(path).ok())
+}
+
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") {
+    if let Some(bytes) = read_first_font(&[
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]) {
         fonts
             .font_data
             .insert("dejavu".to_owned(), egui::FontData::from_owned(bytes));
@@ -1707,7 +1714,10 @@ fn configure_fonts(ctx: &egui::Context) {
             fam.push("dejavu".to_owned());
         }
     }
-    if let Ok(bytes) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf") {
+    if let Some(bytes) = read_first_font(&[
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ]) {
         fonts
             .font_data
             .insert("dejavu_mono".to_owned(), egui::FontData::from_owned(bytes));

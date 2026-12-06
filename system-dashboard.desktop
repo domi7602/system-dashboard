@@ -8,3 +8,4 @@ Icon=system-dashboard
 Terminal=false
 Categories=System;Monitor;
 StartupNotify=true
+StartupWMClass=system-dashboard

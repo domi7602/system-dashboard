@@ -32,14 +32,22 @@ cd system-dashboard
 cargo run --release
 ```
 
-## Als Benutzer-App installieren
+## Als App installieren
+
+Primär systemweit nach `/usr/local/bin` – dieser Pfad ist immer im PATH:
 
 ```bash
 cargo build --release
-install -Dm755 target/release/system-dashboard "$HOME/.local/bin/system-dashboard"
+sudo install -Dm755 target/release/system-dashboard /usr/local/bin/system-dashboard
 install -Dm644 assets/icon.png "$HOME/.local/share/icons/hicolor/256x256/apps/system-dashboard.png"
 install -Dm644 system-dashboard.desktop "$HOME/.local/share/applications/system-dashboard.desktop"
 update-desktop-database "$HOME/.local/share/applications"
+```
+
+Alternativ ohne sudo nach `~/.local/bin`. Dann muss `~/.local/bin` im PATH der Sitzung liegen (z. B. in `~/.profile` oder `~/.config/environment.d/`), sonst findet die Desktop-Datei die Binary nicht:
+
+```bash
+install -Dm755 target/release/system-dashboard "$HOME/.local/bin/system-dashboard"
 ```
 
 Danach ist das Dashboard im Anwendungsmenü und über `system-dashboard` startbar.
@@ -48,6 +56,9 @@ Danach ist das Dashboard im Anwendungsmenü und über `system-dashboard` startba
 
 - Linux-Desktop (X11 oder Wayland mit OpenGL)
 - Rust-Toolchain (`rustc` / `cargo` über [rustup](https://rustup.rs))
+- Arch/CachyOS-Build-Abhängigkeiten: `sudo pacman -S --needed base-devel libxkbcommon wayland libx11 libxcursor libxrandr libxi mesa`
+- Optional zur Laufzeit: `pciutils`, `mesa-utils`, `nvidia-utils` (NVIDIA-GPU), `ttf-dejavu` (Schrift)
+- Python-Variante zusätzlich: `tk` (Tkinter) und `psutil` (`pip install -r requirements.txt`); ohne `tk` schlägt der Import mit `libtk8.6.so` fehl.
 
 ## Tests
 
