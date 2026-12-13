@@ -47,8 +47,16 @@ pub struct VramProcessInfo {
     pub vram_used: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProcessData {
+    None,
+    CpuRam,
+    Vram,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub process_data: ProcessData,
     pub measured_at: std::time::Instant,
     pub cpu_total: f32,
     pub cpu_per_core: Vec<f32>,
@@ -57,7 +65,7 @@ pub struct Snapshot {
     pub ram_used: u64,
     pub ram_total: u64,
     pub ram_available: u64,
-    pub swap_percent: float_or_f32!(),
+    pub swap_percent: f32,
     pub swap_used: u64,
     pub swap_total: u64,
     pub disks: Vec<DiskInfo>,
@@ -74,13 +82,6 @@ pub struct Snapshot {
     pub vram_process_capacity: Option<u64>,
     pub uptime: u64,
 }
-
-macro_rules! float_or_f32 {
-    () => {
-        f32
-    };
-}
-use float_or_f32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSortKey {
@@ -153,22 +154,21 @@ pub fn compute_sparkline_scale(values: &[f32], auto_scale: bool, min_scale: f32)
     (peak * 1.15).max(min_scale)
 }
 
-pub fn filter_and_sort_processes(
-    processes: &[ProcessInfo],
+pub fn filter_and_sort_processes<'a>(
+    processes: &'a [ProcessInfo],
     query: &str,
     sort_key: ProcessSortKey,
     descending: bool,
-) -> Vec<ProcessInfo> {
+) -> Vec<&'a ProcessInfo> {
     let needle = query.trim().to_lowercase();
-    let mut list: Vec<ProcessInfo> = if needle.is_empty() {
-        processes.to_vec()
-    } else {
-        processes
-            .iter()
-            .filter(|p| p.name.to_lowercase().contains(&needle) || p.pid.to_string().contains(&needle))
-            .cloned()
-            .collect()
-    };
+    let mut list: Vec<_> = processes
+        .iter()
+        .filter(|p| {
+            needle.is_empty()
+                || p.name.to_lowercase().contains(&needle)
+                || p.pid.to_string().contains(&needle)
+        })
+        .collect();
 
     list.sort_by(|a, b| {
         let ord = match sort_key {
@@ -182,7 +182,11 @@ pub fn filter_and_sort_processes(
                 .memory_percent
                 .partial_cmp(&b.memory_percent)
                 .unwrap_or(Ordering::Equal)
-                .then_with(|| a.cpu_percent.partial_cmp(&b.cpu_percent).unwrap_or(Ordering::Equal))
+                .then_with(|| {
+                    a.cpu_percent
+                        .partial_cmp(&b.cpu_percent)
+                        .unwrap_or(Ordering::Equal)
+                })
                 .then_with(|| b.pid.cmp(&a.pid)),
             ProcessSortKey::Primary => a
                 .cpu_percent
@@ -204,22 +208,21 @@ pub fn filter_and_sort_processes(
     list
 }
 
-pub fn filter_and_sort_vram_processes(
-    processes: &[VramProcessInfo],
+pub fn filter_and_sort_vram_processes<'a>(
+    processes: &'a [VramProcessInfo],
     query: &str,
     sort_key: ProcessSortKey,
     descending: bool,
-) -> Vec<VramProcessInfo> {
+) -> Vec<&'a VramProcessInfo> {
     let needle = query.trim().to_lowercase();
-    let mut list: Vec<VramProcessInfo> = if needle.is_empty() {
-        processes.to_vec()
-    } else {
-        processes
-            .iter()
-            .filter(|p| p.name.to_lowercase().contains(&needle) || p.pid.to_string().contains(&needle))
-            .cloned()
-            .collect()
-    };
+    let mut list: Vec<_> = processes
+        .iter()
+        .filter(|p| {
+            needle.is_empty()
+                || p.name.to_lowercase().contains(&needle)
+                || p.pid.to_string().contains(&needle)
+        })
+        .collect();
 
     list.sort_by(|a, b| {
         let ord = match sort_key {
@@ -275,7 +278,10 @@ mod tests {
 
     #[test]
     fn test_sparkline_scale() {
-        assert_eq!(compute_sparkline_scale(&[10.0, 50.0], false, 65536.0), 100.0);
+        assert_eq!(
+            compute_sparkline_scale(&[10.0, 50.0], false, 65536.0),
+            100.0
+        );
         assert_eq!(compute_sparkline_scale(&[], true, 65536.0), 65536.0);
         assert!((compute_sparkline_scale(&[100_000.0], true, 65536.0) - 115_000.0).abs() < 1.0);
     }
@@ -307,7 +313,10 @@ mod tests {
         ];
 
         let by_cpu = filter_and_sort_processes(&procs, "", ProcessSortKey::Primary, true);
-        assert_eq!(by_cpu.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![200, 150, 100]);
+        assert_eq!(
+            by_cpu.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![200, 150, 100]
+        );
 
         let filtered = filter_and_sort_processes(&procs, "15", ProcessSortKey::Pid, true);
         assert_eq!(filtered.len(), 1);

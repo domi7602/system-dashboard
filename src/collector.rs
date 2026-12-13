@@ -2,87 +2,156 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-use sysinfo::{Components, Disks, Networks, ProcessesToUpdate, System};
+use sysinfo::{Components, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 
+use crate::history::{accept_history_sample, History, HistoryPoint};
 use crate::model::{
-    DiskInfo, GpuInfo, ProcessInfo, Snapshot, TemperatureInfo, VramProcessInfo,
+    vram_percent, DiskInfo, GpuInfo, ProcessData, ProcessInfo, Snapshot, TemperatureInfo,
+    VramProcessInfo,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+struct Schedule {
+    processes: ProcessData,
+    interval: Duration,
+    paused: bool,
+}
+
+struct Feed {
+    schedule: Schedule,
+    running: bool,
+    minimized: bool,
+    resumed_at: Option<Instant>,
+    latest: Option<Snapshot>,
+    history: History,
+}
+
 pub struct CollectorHandle {
-    pub latest: Arc<Mutex<Option<Snapshot>>>,
-    paused: Arc<AtomicBool>,
-    interval_ms: Arc<AtomicU64>,
-    running: Arc<AtomicBool>,
+    feed: Arc<Mutex<Feed>>,
+    worker: thread::Thread,
 }
 
 impl CollectorHandle {
-    pub fn start(ctx: egui::Context, initial_interval_secs: f32) -> Self {
-        let latest = Arc::new(Mutex::new(None));
-        let paused = Arc::new(AtomicBool::new(false));
-        let interval_ms = Arc::new(AtomicU64::new((initial_interval_secs * 1000.0) as u64));
-        let running = Arc::new(AtomicBool::new(true));
-
-        let latest_bg = Arc::clone(&latest);
-        let paused_bg = Arc::clone(&paused);
-        let interval_bg = Arc::clone(&interval_ms);
-        let running_bg = Arc::clone(&running);
-
-        thread::spawn(move || {
-            let mut collector = LinuxCollector::new();
-            // Kurzer Warmup für genaue CPU- und Raten-Deltas
-            thread::sleep(Duration::from_millis(200));
-
-            while running_bg.load(Ordering::Relaxed) {
-                let tick_start = Instant::now();
-                if !paused_bg.load(Ordering::Relaxed) {
-                    let snapshot = collector.collect();
-                    if let Ok(mut guard) = latest_bg.lock() {
-                        *guard = Some(snapshot);
+    pub fn start(ctx: egui::Context, secs: f32, processes: ProcessData) -> Self {
+        let feed = Arc::new(Mutex::new(Feed {
+            schedule: Schedule {
+                processes,
+                interval: Duration::from_secs_f32(secs),
+                paused: false,
+            },
+            running: true,
+            minimized: false,
+            resumed_at: None,
+            latest: None,
+            history: History::default(),
+        }));
+        let shared = Arc::clone(&feed);
+        let join = thread::spawn(move || {
+            let mut collector = LinuxCollector::new(processes);
+            let mut next = Instant::now() + Duration::from_millis(210);
+            let mut previous = None;
+            loop {
+                let schedule = {
+                    let state = shared.lock().unwrap();
+                    if !state.running {
+                        break;
                     }
-                    ctx.request_repaint();
+                    state.schedule
+                };
+                if schedule.paused {
+                    previous = Some(schedule);
+                    thread::park();
+                    continue;
                 }
-
-                let target_ms = interval_bg.load(Ordering::Relaxed).max(250);
-                let elapsed = tick_start.elapsed();
-                let target = Duration::from_millis(target_ms);
-                if elapsed < target {
-                    let mut remaining = target - elapsed;
-                    while remaining > Duration::ZERO && running_bg.load(Ordering::Relaxed) {
-                        let step = remaining.min(Duration::from_millis(100));
-                        thread::sleep(step);
-                        remaining = remaining.saturating_sub(step);
-                    }
+                // Ein Tabwechsel weckt auch das Eco-Profil direkt. CPU-Deltas brauchen
+                // trotzdem einen Mindestabstand zwischen den Messungen.
+                if previous.is_some_and(|s| s != schedule) {
+                    next = collector.last_time + Duration::from_millis(210);
+                }
+                previous = Some(schedule);
+                if Instant::now() < next {
+                    thread::park_timeout(next.saturating_duration_since(Instant::now()));
+                    continue;
+                }
+                next = Instant::now() + schedule.interval;
+                let interest = if shared.lock().unwrap().latest.is_some() {
+                    // Wenn der Compositor keine Frames zulässt, genügen die Systemdaten.
+                    ProcessData::None
+                } else {
+                    schedule.processes
+                };
+                let snap = collector.collect(interest);
+                let mut state = shared.lock().unwrap();
+                if state.schedule.paused {
+                    continue;
+                }
+                let Some(gap) = accept_history_sample(&mut state.resumed_at, snap.measured_at)
+                else {
+                    continue;
+                };
+                // Der Verlauf läuft weiter, selbst wenn Wayland keine Frames anfordert.
+                let gpu = snap.gpu.as_ref();
+                state.history.push(
+                    snap.measured_at,
+                    [
+                        Some(snap.cpu_total.clamp(0.0, 100.0)),
+                        Some(snap.ram_percent.clamp(0.0, 100.0)),
+                        gpu.and_then(|g| g.utilization).map(|v| v.clamp(0.0, 100.0)),
+                        gpu.and_then(|g| vram_percent(g.vram_used, g.vram_total)),
+                        Some(snap.net_down.max(0.0) as f32),
+                        Some(snap.net_up.max(0.0) as f32),
+                    ],
+                    gap,
+                );
+                state.latest = Some(snap);
+                let repaint = !state.minimized;
+                drop(state);
+                if repaint {
+                    ctx.request_repaint();
                 }
             }
         });
-
         Self {
-            latest,
-            paused,
-            interval_ms,
-            running,
+            feed,
+            worker: join.thread().clone(),
         }
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+    pub fn take_latest(&self) -> Option<Snapshot> {
+        self.feed.lock().unwrap().latest.take()
     }
 
-    pub fn set_interval_secs(&self, secs: f32) {
-        self.interval_ms
-            .store((secs.max(0.25) * 1000.0) as u64, Ordering::Relaxed);
+    pub fn series(&self, metric: usize, minutes: u64) -> Vec<HistoryPoint> {
+        self.feed.lock().unwrap().history.series(metric, minutes)
+    }
+
+    pub fn configure(&self, secs: f32, processes: ProcessData, paused: bool, minimized: bool) {
+        let mut state = self.feed.lock().unwrap();
+        state.minimized = minimized;
+        let schedule = Schedule {
+            interval: Duration::from_secs_f32(secs),
+            processes,
+            paused,
+        };
+        if state.schedule != schedule {
+            if state.schedule.paused && !paused {
+                state.resumed_at = Some(Instant::now());
+                state.latest = None;
+            }
+            state.schedule = schedule;
+            self.worker.unpark();
+        }
     }
 }
 
 impl Drop for CollectorHandle {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.feed.lock().unwrap().running = false;
+        self.worker.unpark();
     }
 }
 
@@ -137,9 +206,12 @@ struct LinuxCollector {
 }
 
 impl LinuxCollector {
-    fn new() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+    fn new(interest: ProcessData) -> Self {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        if interest == ProcessData::CpuRam {
+            refresh_processes(&mut sys);
+        }
         let disks = Disks::new_with_refreshed_list();
         let networks = Networks::new_with_refreshed_list();
         let components = Components::new_with_refreshed_list();
@@ -159,14 +231,16 @@ impl LinuxCollector {
         }
     }
 
-    fn collect(&mut self) -> Snapshot {
+    fn collect(&mut self, interest: ProcessData) -> Snapshot {
         let now = Instant::now();
         let dt = now.duration_since(self.last_time).as_secs_f64().max(0.05);
         self.last_time = now;
 
-        self.sys.refresh_cpu_all();
+        self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        if interest == ProcessData::CpuRam {
+            refresh_processes(&mut self.sys);
+        }
         self.disks.refresh(true);
         self.networks.refresh(true);
         self.components.refresh(true);
@@ -208,43 +282,46 @@ impl LinuxCollector {
         let gpu = self.read_gpu();
         let temperatures = read_temperatures(&self.components);
 
-        let num_cpus = self.sys.cpus().len().max(1) as f32;
-        let mut processes: Vec<ProcessInfo> = self
-            .sys
-            .processes()
-            .iter()
-            .map(|(pid, proc_)| {
-                let mem_bytes = proc_.memory();
-                let mem_pct = if ram_total > 0 {
-                    (mem_bytes as f64 / ram_total as f64 * 100.0) as f32
-                } else {
-                    0.0
-                };
-                // sysinfo cpu_usage() kann auf Multi-Core >100% sein; auf Gesamtsystem oder 0..100*cores normieren
-                let cpu_pct = (proc_.cpu_usage() / num_cpus).clamp(0.0, 100.0);
-                ProcessInfo {
-                    pid: pid.as_u32(),
-                    name: proc_.name().to_string_lossy().into_owned(),
-                    cpu_percent: cpu_pct,
-                    memory_percent: mem_pct,
-                    memory_bytes: mem_bytes,
-                }
-            })
-            .collect();
-        processes.sort_by(|a, b| {
-            b.cpu_percent
-                .partial_cmp(&a.cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let (vram_processes, process_source) =
-            self.read_vram_processes(gpu.as_ref().map(|g| g.source));
-        let vram_process_capacity = process_capacity(
-            gpu.as_ref().map(|g| (g.source, g.process_capacity)),
-            process_source,
-        );
+        let mut processes = Vec::new();
+        let mut vram_processes = Vec::new();
+        let mut vram_process_capacity = None;
+        match interest {
+            ProcessData::CpuRam => {
+                let num_cpus = self.sys.cpus().len().max(1) as f32;
+                processes = self
+                    .sys
+                    .processes()
+                    .iter()
+                    .filter(|(_, process)| {
+                        process.thread_kind() != Some(sysinfo::ThreadKind::Userland)
+                    })
+                    .map(|(pid, process)| {
+                        let memory_bytes = process.memory();
+                        ProcessInfo {
+                            pid: pid.as_u32(),
+                            name: if process.name().len() >= 15 {
+                                resolve_proc_name(&Path::new("/proc").join(pid.to_string()))
+                            } else {
+                                process.name().to_string_lossy().into_owned()
+                            },
+                            cpu_percent: (process.cpu_usage() / num_cpus).clamp(0.0, 100.0),
+                            memory_percent: 100.0 * memory_bytes as f32 / ram_total.max(1) as f32,
+                            memory_bytes,
+                        }
+                    })
+                    .collect();
+            }
+            ProcessData::Vram => {
+                let (list, source) = self.read_vram_processes(gpu.as_ref().map(|g| g.source));
+                vram_processes = list;
+                vram_process_capacity =
+                    process_capacity(gpu.as_ref().map(|g| (g.source, g.process_capacity)), source);
+            }
+            ProcessData::None => {}
+        }
 
         Snapshot {
+            process_data: interest,
             measured_at: now,
             cpu_total,
             cpu_per_core,
@@ -456,7 +533,7 @@ impl LinuxCollector {
         displayed_source: Option<GpuSource>,
     ) -> (Vec<VramProcessInfo>, GpuSource) {
         if self.nvidia.can_query() {
-            if let Some(list) = read_nvidia_vram_processes(&self.sys) {
+            if let Some(list) = read_nvidia_vram_processes() {
                 if !list.is_empty() || displayed_source == Some(GpuSource::Nvidia) {
                     return (list, GpuSource::Nvidia);
                 }
@@ -464,6 +541,17 @@ impl LinuxCollector {
         }
         (read_amd_vram_fdinfo(Path::new("/proc")), GpuSource::Drm)
     }
+}
+
+fn refresh_processes(sys: &mut System) {
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_cpu()
+            .with_memory(),
+    );
 }
 
 fn read_cpu_model_short(sys: &System) -> String {
@@ -522,8 +610,11 @@ fn read_disks(disks: &Disks) -> Vec<DiskInfo> {
         });
     }
 
-    list.sort_by(|a, b| (a.mountpoint != "/").cmp(&(b.mountpoint != "/")).then_with(|| a.mountpoint.cmp(&b.mountpoint)));
-    list.truncate(3);
+    list.sort_by(|a, b| {
+        (a.mountpoint != "/")
+            .cmp(&(b.mountpoint != "/"))
+            .then_with(|| a.mountpoint.cmp(&b.mountpoint))
+    });
     list
 }
 
@@ -549,7 +640,10 @@ fn read_proc_disk_sectors() -> Option<(u64, u64)> {
                     .map(|(_, suffix)| !suffix.chars().all(|c| c.is_ascii_digit()))
                     .unwrap_or(true)
         } else {
-            !dev.chars().last().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            !dev.chars()
+                .last()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
         };
         if !is_whole_disk {
             continue;
@@ -654,9 +748,12 @@ fn parse_nvidia_gpu_line(line: &str) -> Option<GpuInfo> {
     .then_some(gpu)
 }
 
-fn read_nvidia_vram_processes(sys: &System) -> Option<Vec<VramProcessInfo>> {
+fn read_nvidia_vram_processes() -> Option<Vec<VramProcessInfo>> {
     let out = Command::new("nvidia-smi")
-        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -675,10 +772,7 @@ fn read_nvidia_vram_processes(sys: &System) -> Option<Vec<VramProcessInfo>> {
     let mut list: Vec<VramProcessInfo> = usage
         .into_iter()
         .map(|(pid, vram_used)| {
-            let name = sys
-                .process(sysinfo::Pid::from_u32(pid))
-                .map(|p| p.name().to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Unbekannt".to_string());
+            let name = resolve_proc_name(&Path::new("/proc").join(pid.to_string()));
             VramProcessInfo {
                 pid,
                 name,
@@ -686,43 +780,48 @@ fn read_nvidia_vram_processes(sys: &System) -> Option<Vec<VramProcessInfo>> {
             }
         })
         .collect();
-    list.sort_by(|a, b| b.vram_used.cmp(&a.vram_used).then_with(|| a.pid.cmp(&b.pid)));
+    list.sort_by(|a, b| {
+        b.vram_used
+            .cmp(&a.vram_used)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
     Some(list)
 }
 
-pub fn parse_fdinfo_vram_bytes(text: &str) -> (Option<String>, u64) {
-    let mut vram_bytes = 0u64;
-    let mut client_id: Option<String> = None;
+fn drm_bytes(raw: &str) -> Option<u64> {
+    let mut fields = raw.split_whitespace();
+    let amount = fields.next()?.parse::<u64>().ok()?;
+    let unit = match fields.next().unwrap_or("B").to_ascii_lowercase().as_str() {
+        "b" => 1,
+        "kb" => 1000,
+        "kib" => 1024,
+        "mb" => 1_000_000,
+        "mib" => 1024 * 1024,
+        "gb" => 1_000_000_000,
+        "gib" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    Some(amount.saturating_mul(unit))
+}
 
+pub fn parse_fdinfo_vram_bytes(text: &str) -> (Option<String>, u64) {
+    let mut allocated = None;
+    let mut legacy = None;
+    let mut client = None;
     for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("drm-memory-vram:") {
-            let mut parts = rest.split_whitespace();
-            if let Some(num_str) = parts.next() {
-                if let Ok(amount) = num_str.parse::<u64>() {
-                    let unit = parts.next().unwrap_or("b").to_lowercase();
-                    let factor: u64 = match unit.as_str() {
-                        "" | "b" => 1,
-                        "kb" => 1000,
-                        "kib" => 1024,
-                        "mb" => 1000 * 1000,
-                        "mib" => 1024 * 1024,
-                        "gb" => 1000 * 1000 * 1000,
-                        "gib" => 1024 * 1024 * 1024,
-                        _ => 1,
-                    };
-                    vram_bytes = amount.saturating_mul(factor);
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("drm-client-id:") {
-            let id = rest.trim();
-            if !id.is_empty() {
-                client_id = Some(id.to_string());
-            }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "drm-total-vram" => allocated = drm_bytes(value),
+            "drm-memory-vram" => legacy = drm_bytes(value),
+            "drm-client-id" if !value.trim().is_empty() => client = Some(value.trim().to_owned()),
+            _ => {}
         }
     }
-
-    (client_id, vram_bytes)
+    // Zugeordneter Speicher pro Client. Der ältere AMD-Zähler kann bei
+    // Speicherverlagerungen sogar größer als die gesamte Karte werden.
+    (client, allocated.or(legacy).unwrap_or_default())
 }
 
 pub fn read_amd_vram_fdinfo(proc_root: &Path) -> Vec<VramProcessInfo> {
@@ -748,11 +847,18 @@ pub fn read_amd_vram_fdinfo(proc_root: &Path) -> Vec<VramProcessInfo> {
         let mut seen_clients: HashSet<String> = HashSet::new();
         let mut total_bytes: u64 = 0;
 
+        let fd_dir = entry.path().join("fd");
         for fd in fds.flatten() {
+            // Der Inhalt fremder Pipes, Sockets und Dateien ist für DRM irrelevant.
+            if let Ok(target) = fs::read_link(fd_dir.join(fd.file_name())) {
+                if !target.starts_with("/dev/dri") {
+                    continue;
+                }
+            }
             let Ok(text) = fs::read_to_string(fd.path()) else {
                 continue;
             };
-            if !text.contains("drm-memory-vram:") {
+            if !text.contains("drm-memory-vram:") && !text.contains("drm-total-vram:") {
                 continue;
             }
             let (client_id, vram_bytes) = parse_fdinfo_vram_bytes(&text);
@@ -781,7 +887,11 @@ pub fn read_amd_vram_fdinfo(proc_root: &Path) -> Vec<VramProcessInfo> {
             }
         })
         .collect();
-    list.sort_by(|a, b| b.vram_used.cmp(&a.vram_used).then_with(|| a.pid.cmp(&b.pid)));
+    list.sort_by(|a, b| {
+        b.vram_used
+            .cmp(&a.vram_used)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
     list
 }
 
@@ -842,6 +952,17 @@ pub fn normalize_sensor_label(raw_label: &str) -> Option<(String, String)> {
         }
     };
 
+    // sysinfo übergibt je nach hwmon-Treiber nur das Label ohne Chipnamen.
+    if matches!(trimmed, "Tctl" | "Tdie")
+        || trimmed.starts_with("Package id ")
+        || trimmed.starts_with("Tccd")
+        || trimmed.starts_with("Core ")
+    {
+        return Some(("CPU".to_string(), trimmed.to_string()));
+    }
+    if trimmed == "Composite" {
+        return Some(("NVMe".to_owned(), trimmed.to_owned()));
+    }
     if trimmed.contains("k10temp") || trimmed.contains("coretemp") {
         if !trimmed.contains("Tctl")
             && !trimmed.contains("Package id 0")
@@ -895,13 +1016,18 @@ fn read_temperatures(components: &Components) -> Vec<TemperatureInfo> {
         });
     }
 
-    temps.sort_by_key(|t| match t.name.as_str() {
-        "CPU" => 0,
-        "GPU" => 1,
-        "NVMe" => 2,
-        _ => 5,
+    temps.sort_by_key(|t| {
+        (
+            match t.name.as_str() {
+                "CPU" => 0,
+                "GPU" => 1,
+                "NVMe" => 2,
+                _ => 5,
+            },
+            !matches!(t.label.as_str(), "Tctl" | "Package id 0" | "Edge"),
+            t.label.clone(),
+        )
     });
-    temps.truncate(5);
     temps
 }
 
@@ -1048,6 +1174,33 @@ mod tests {
     }
 
     #[test]
+    fn vram_prefers_client_allocation_and_keeps_real_zero() {
+        assert_eq!(
+            parse_fdinfo_vram_bytes("drm-memory-vram: 14 GiB\ndrm-total-vram: 240 MiB").1,
+            240 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_fdinfo_vram_bytes("drm-total-vram: 0\ndrm-memory-vram: 20 MiB").1,
+            0
+        );
+        assert_eq!(
+            parse_fdinfo_vram_bytes("drm-total-vram: ?\ndrm-memory-vram: 2 MiB").1,
+            2 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn hwmon_raw_cpu_and_nvme_labels_are_recognized() {
+        for raw in ["Tctl", "Package id 0", "Tccd1", "Tdie"] {
+            assert_eq!(
+                normalize_sensor_label(raw),
+                Some(("CPU".to_string(), raw.to_string()))
+            );
+        }
+        assert_eq!(normalize_sensor_label("Composite").unwrap().0, "NVMe");
+    }
+
+    #[test]
     fn test_parse_fdinfo_vram_units() {
         let text = "drm-client-id:\t42\ndrm-memory-vram:\t1536 KiB\n";
         let (cid, bytes) = parse_fdinfo_vram_bytes(text);
@@ -1128,7 +1281,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join("comm"), "system-dashboar\n").unwrap();
-        fs::write(tmp.join("cmdline"), b"/usr/local/bin/system-dashboard\0--flag\0").unwrap();
+        fs::write(
+            tmp.join("cmdline"),
+            b"/usr/local/bin/system-dashboard\0--flag\0",
+        )
+        .unwrap();
 
         assert_eq!(resolve_proc_name(&tmp), "system-dashboard");
         let _ = fs::remove_dir_all(&tmp);

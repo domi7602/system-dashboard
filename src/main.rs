@@ -1,16 +1,16 @@
 mod app;
+mod chart;
 mod collector;
+mod desktop;
 mod history;
 mod model;
+mod theme;
 mod widgets;
 
-use std::path::Path;
-
-use eframe::egui;
-
 fn load_icon() -> Option<egui::IconData> {
-    let icon_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
-    let img = image::open(icon_path).ok()?.into_rgba8();
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()?
+        .into_rgba8();
     let (width, height) = img.dimensions();
     Some(egui::IconData {
         rgba: img.into_raw(),
@@ -19,25 +19,17 @@ fn load_icon() -> Option<egui::IconData> {
     })
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("System Dashboard")
-        .with_inner_size([1320.0, 920.0])
+        // Wayland: App-ID setzen, damit GNOME Fenster und .desktop-Datei zusammenbringt
+        .with_app_id("system-dashboard")
+        .with_inner_size([1100.0, 720.0])
         .with_min_inner_size([680.0, 520.0]);
 
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
 
-    let options = eframe::NativeOptions {
-        viewport,
-        persist_window: false,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "System Dashboard",
-        options,
-        Box::new(|cc| Ok(Box::new(app::DashboardApp::new(cc)))),
-    )
+    desktop::run(viewport)
 }

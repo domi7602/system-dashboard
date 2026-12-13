@@ -1,8 +1,8 @@
 # Maintainer: Dominik <domi7602@users.noreply.github.com>
 pkgname=system-dashboard-git
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc="GPU-beschleunigtes Live-Dashboard für Linux (Rust, egui)"
+pkgdesc="Ressourcenschonendes Live-Dashboard für Linux (Rust, egui)"
 arch=('x86_64')
 url="https://github.com/domi7602/system-dashboard"
 license=('MIT')
@@ -14,7 +14,7 @@ optdepends=(
   'ttf-dejavu: DejaVu-Schrift'
   'tk: Python-Variante (system_dashboard.py)'
 )
-makedepends=('git' 'rust' 'pkgconf' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'libxkbcommon' 'wayland' 'mesa')
+makedepends=('git' 'rust' 'pkgconf' 'libx11' 'libxcursor' 'libxrandr' 'libxi' 'libxkbcommon' 'wayland')
 provides=('system-dashboard')
 conflicts=('system-dashboard')
 source=("$pkgname::git+$url.git")
