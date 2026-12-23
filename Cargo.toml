@@ -3,19 +3,44 @@ name = "system-dashboard"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.92"
-description = "Modernes Live-Systemdashboard für Linux mit Rust und egui (Software-Renderer)"
+description = "Modernes Live-Systemdashboard für Windows und Linux mit Rust und egui (Software-Renderer)"
+build = "build.rs"
+
+[package.metadata.winresource]
+OriginalFilename = "system-dashboard.exe"
+FileDescription = "System Dashboard"
+ProductName = "System Dashboard"
 
 [dependencies]
 egui = "0.34"
-egui-winit = { version = "0.34", default-features = false, features = ["clipboard", "wayland", "x11"] }
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
 egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
-winit = "0.30"
-softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4", default-features = false }
 bytemuck = "1"
 ron = "0.8"
 serde = { version = "1", features = ["derive"] }
 sysinfo = { version = "0.37.2", default-features = false, features = ["component", "disk", "network", "system"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+egui-winit = { version = "0.34", default-features = false, features = ["x11", "wayland"] }
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+wmi = { version = "0.18", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

@@ -2,6 +2,11 @@ use super::*;
 use crate::model::{ProcessInfo, VramProcessInfo};
 use egui::{ScrollArea, Sense, UiBuilder};
 
+#[cfg(target_os = "windows")]
+const TERMINATE_LABELS: [&str; 2] = ["Beenden", "Erzwingen"];
+#[cfg(not(target_os = "windows"))]
+const TERMINATE_LABELS: [&str; 2] = ["SIGTERM", "SIGKILL"];
+
 enum Rows<'a> {
     System(Vec<&'a ProcessInfo>),
     Vram(Vec<&'a VramProcessInfo>, u64),
@@ -394,16 +399,19 @@ impl DashboardApp {
                 sel.confirm_kill = false;
             }
             let controls = actions.at(40., 0., actions.width() - 40., 34.);
-            for (i, (name, color)) in [("SIGTERM", p.metrics[3]), ("SIGKILL", p.danger)]
-                .into_iter()
-                .enumerate()
+            for (i, (name, color)) in [
+                (TERMINATE_LABELS[0], p.metrics[3]),
+                (TERMINATE_LABELS[1], p.danger),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 if button(ui, controls.cell(i, 2, 1, 6.), name, p, color).clicked() {
                     let result = send_process_signal(pid, i == 1);
                     let message = match result {
                         Ok(()) => {
                             self.selected = None;
-                            format!("{name} an PID {pid} gesendet")
+                            format!("{name}: PID {pid}")
                         }
                         Err(e) => e,
                     };

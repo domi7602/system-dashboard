@@ -178,10 +178,10 @@ impl DashboardApp {
             reset_scroll: true,
             selected: None,
             toast: None,
-            host: System::host_name().unwrap_or_else(|| "Linux".into()),
+            host: System::host_name().unwrap_or_else(|| "Unbekannt".into()),
             os: System::long_os_version()
                 .or_else(System::name)
-                .unwrap_or_else(|| "Linux".into()),
+                .unwrap_or_else(|| "Unbekannt".into()),
             kernel: System::kernel_version().unwrap_or_else(|| "–".into()),
         }
     }

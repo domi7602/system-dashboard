@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -13,6 +15,11 @@ use crate::model::{
     vram_percent, DiskInfo, GpuInfo, ProcessData, ProcessInfo, Snapshot, TemperatureInfo,
     VramProcessInfo,
 };
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows::WindowsSystem;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Schedule {
@@ -51,7 +58,7 @@ impl CollectorHandle {
         }));
         let shared = Arc::clone(&feed);
         let join = thread::spawn(move || {
-            let mut collector = LinuxCollector::new(processes);
+            let mut collector = Collector::new(processes);
             let mut next = Instant::now() + Duration::from_millis(210);
             let mut previous = None;
             loop {
@@ -178,8 +185,11 @@ impl NvidiaQueryState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GpuSource {
+    #[cfg(any(target_os = "linux", test))]
     Drm,
     Nvidia,
+    #[cfg(any(target_os = "windows", test))]
+    WindowsDxgi,
 }
 
 struct GpuReading {
@@ -193,19 +203,23 @@ fn process_capacity(gpu: Option<(GpuSource, Option<u64>)>, source: GpuSource) ->
         .and_then(|(_, capacity)| capacity)
 }
 
-struct LinuxCollector {
+struct Collector {
     sys: System,
     disks: Disks,
     networks: Networks,
     components: Components,
     last_time: Instant,
+    #[cfg(target_os = "linux")]
     last_disk_sectors: Option<(u64, u64)>,
+    #[cfg(target_os = "linux")]
     gpu_name_cache: HashMap<PathBuf, String>,
     cpu_model_cache: String,
     nvidia: NvidiaQueryState,
+    #[cfg(target_os = "windows")]
+    windows: WindowsSystem,
 }
 
-impl LinuxCollector {
+impl Collector {
     fn new(interest: ProcessData) -> Self {
         let mut sys = System::new();
         sys.refresh_cpu_usage();
@@ -216,7 +230,6 @@ impl LinuxCollector {
         let networks = Networks::new_with_refreshed_list();
         let components = Components::new_with_refreshed_list();
         let cpu_model_cache = read_cpu_model_short(&sys);
-        let last_disk_sectors = read_proc_disk_sectors();
 
         Self {
             sys,
@@ -224,10 +237,14 @@ impl LinuxCollector {
             networks,
             components,
             last_time: Instant::now(),
-            last_disk_sectors,
+            #[cfg(target_os = "linux")]
+            last_disk_sectors: read_proc_disk_sectors(),
+            #[cfg(target_os = "linux")]
             gpu_name_cache: HashMap::new(),
             cpu_model_cache,
             nvidia: NvidiaQueryState::default(),
+            #[cfg(target_os = "windows")]
+            windows: WindowsSystem::new(),
         }
     }
 
@@ -280,7 +297,21 @@ impl LinuxCollector {
         let net_up = net_up_bytes as f64 / dt;
 
         let gpu = self.read_gpu();
-        let temperatures = read_temperatures(&self.components);
+        let mut temperatures = read_temperatures(&self.components);
+        #[cfg(target_os = "windows")]
+        temperatures.extend(self.windows.read_thermal_zones());
+        temperatures.sort_by_key(|t| {
+            (
+                match t.name.as_str() {
+                    "CPU" => 0,
+                    "GPU" => 1,
+                    "NVMe" => 2,
+                    _ => 5,
+                },
+                !matches!(t.label.as_str(), "Tctl" | "Package id 0" | "Edge"),
+                t.label.clone(),
+            )
+        });
 
         let mut processes = Vec::new();
         let mut vram_processes = Vec::new();
@@ -299,11 +330,7 @@ impl LinuxCollector {
                         let memory_bytes = process.memory();
                         ProcessInfo {
                             pid: pid.as_u32(),
-                            name: if process.name().len() >= 15 {
-                                resolve_proc_name(&Path::new("/proc").join(pid.to_string()))
-                            } else {
-                                process.name().to_string_lossy().into_owned()
-                            },
+                            name: process_display_name(&self.sys, pid, process),
                             cpu_percent: (process.cpu_usage() / num_cpus).clamp(0.0, 100.0),
                             memory_percent: 100.0 * memory_bytes as f32 / ram_total.max(1) as f32,
                             memory_bytes,
@@ -349,6 +376,7 @@ impl LinuxCollector {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn compute_disk_io_rates(&mut self, dt: f64) -> (f64, f64) {
         let current = read_proc_disk_sectors();
         let rates = match (self.last_disk_sectors, current) {
@@ -363,15 +391,42 @@ impl LinuxCollector {
         rates
     }
 
+    #[cfg(target_os = "windows")]
+    fn compute_disk_io_rates(&self, dt: f64) -> (f64, f64) {
+        let mut seen = HashSet::new();
+        let mut read_bytes = 0u64;
+        let mut written_bytes = 0u64;
+        for disk in &self.disks {
+            let usage = disk.usage();
+            // sysinfo kann ein Volume an mehreren Mountpunkten listen.
+            let key = windows::volume_key(disk.mount_point())
+                .unwrap_or_else(|| disk.mount_point().to_string_lossy().into_owned());
+            if !seen.insert(key) {
+                continue;
+            }
+            read_bytes = read_bytes.saturating_add(usage.read_bytes);
+            written_bytes = written_bytes.saturating_add(usage.written_bytes);
+        }
+        (read_bytes as f64 / dt, written_bytes as f64 / dt)
+    }
+
     fn read_gpu(&mut self) -> Option<GpuReading> {
         if self.nvidia.can_query() {
             if let Some(gpu) = self.nvidia.observe_telemetry(read_nvidia_gpu()) {
                 return Some(gpu);
             }
         }
-        self.read_drm_gpu(Path::new("/sys/class/drm"))
+        #[cfg(target_os = "linux")]
+        {
+            self.read_drm_gpu(Path::new("/sys/class/drm"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.windows.read_gpu()
+        }
     }
 
+    #[cfg(target_os = "linux")]
     fn read_drm_gpu(&mut self, drm_root: &Path) -> Option<GpuReading> {
         let entries = fs::read_dir(drm_root).ok()?;
         let mut candidates: Vec<(u64, u32, PathBuf)> = Vec::new();
@@ -442,6 +497,7 @@ impl LinuxCollector {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn resolve_drm_gpu_name(&mut self, device_path: &Path, vendor: &str) -> String {
         if let Some(cached) = self.gpu_name_cache.get(device_path) {
             return cached.clone();
@@ -539,7 +595,14 @@ impl LinuxCollector {
                 }
             }
         }
-        (read_amd_vram_fdinfo(Path::new("/proc")), GpuSource::Drm)
+        #[cfg(target_os = "linux")]
+        {
+            (read_amd_vram_fdinfo(Path::new("/proc")), GpuSource::Drm)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            (Vec::new(), GpuSource::WindowsDxgi)
+        }
     }
 }
 
@@ -554,7 +617,27 @@ fn refresh_processes(sys: &mut System) {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn process_display_name(_sys: &System, pid: &sysinfo::Pid, process: &sysinfo::Process) -> String {
+    if process.name().len() >= 15 {
+        resolve_proc_name(&Path::new("/proc").join(pid.to_string()))
+    } else {
+        process.name().to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn process_display_name(_sys: &System, _pid: &sysinfo::Pid, process: &sysinfo::Process) -> String {
+    process
+        .exe()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| process.name().to_string_lossy().into_owned())
+}
+
 fn read_cpu_model_short(sys: &System) -> String {
+    #[cfg(target_os = "linux")]
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
         for line in cpuinfo.lines() {
             if line.to_lowercase().starts_with("model name") {
@@ -577,19 +660,44 @@ fn read_cpu_model_short(sys: &System) -> String {
 }
 
 fn read_disks(disks: &Disks) -> Vec<DiskInfo> {
+    #[cfg(target_os = "linux")]
     let ignored = ["tmpfs", "devtmpfs", "squashfs", "proc", "sysfs", "cgroup2"];
+    #[cfg(target_os = "windows")]
+    let ignored: [&str; 0] = [];
     let mut seen_devices: HashSet<String> = HashSet::new();
     let mut list: Vec<DiskInfo> = Vec::new();
 
     for disk in disks {
         let fstype = disk.file_system().to_string_lossy().into_owned();
-        let mount = disk.mount_point().to_string_lossy().into_owned();
-        let device = disk.name().to_string_lossy().into_owned();
+        let mut mount = disk.mount_point().to_string_lossy().into_owned();
+        #[cfg(target_os = "windows")]
+        if mount.len() > 3 {
+            mount = mount.trim_end_matches('\\').to_string();
+        }
+        let mut device = disk.name().to_string_lossy().into_owned();
+        #[cfg(target_os = "windows")]
+        if device.is_empty() {
+            device = mount.clone();
+        }
 
         if ignored.contains(&fstype.as_str()) || mount.starts_with("/boot") {
             continue;
         }
-        if !seen_devices.insert(device.clone()) {
+        #[cfg(target_os = "windows")]
+        if mount.is_empty() {
+            continue;
+        }
+        let key = {
+            #[cfg(target_os = "windows")]
+            {
+                mount.clone()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                device.clone()
+            }
+        };
+        if !seen_devices.insert(key) {
             continue;
         }
         let total = disk.total_space();
@@ -611,13 +719,27 @@ fn read_disks(disks: &Disks) -> Vec<DiskInfo> {
     }
 
     list.sort_by(|a, b| {
-        (a.mountpoint != "/")
-            .cmp(&(b.mountpoint != "/"))
+        let rank = |disk: &DiskInfo| {
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var("SystemDrive")
+                    .map(|drive| !disk.mountpoint.eq_ignore_ascii_case(&drive))
+                    .unwrap_or(false)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                disk.mountpoint != "/"
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
             .then_with(|| a.mountpoint.cmp(&b.mountpoint))
     });
     list
 }
 
+#[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 fn read_proc_disk_sectors() -> Option<(u64, u64)> {
     let text = fs::read_to_string("/proc/diskstats").ok()?;
     let mut read_sectors: u64 = 0;
@@ -656,10 +778,12 @@ fn read_proc_disk_sectors() -> Option<(u64, u64)> {
     Some((read_sectors, write_sectors))
 }
 
+#[cfg(target_os = "linux")]
 fn read_sysfs_number(path: &Path) -> Option<f64> {
     fs::read_to_string(path).ok()?.trim().parse::<f64>().ok()
 }
 
+#[cfg(target_os = "linux")]
 fn read_hwmon_number(device_path: &Path, filename: &str) -> Option<f64> {
     let hwmon_dir = device_path.join("hwmon");
     let mut entries: Vec<PathBuf> = fs::read_dir(hwmon_dir)
@@ -676,6 +800,7 @@ fn read_hwmon_number(device_path: &Path, filename: &str) -> Option<f64> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn read_active_clock(path: &Path) -> Option<f64> {
     let text = fs::read_to_string(path).ok()?;
     for line in text.lines() {
@@ -772,7 +897,7 @@ fn read_nvidia_vram_processes() -> Option<Vec<VramProcessInfo>> {
     let mut list: Vec<VramProcessInfo> = usage
         .into_iter()
         .map(|(pid, vram_used)| {
-            let name = resolve_proc_name(&Path::new("/proc").join(pid.to_string()));
+            let name = process_name_by_pid(pid);
             VramProcessInfo {
                 pid,
                 name,
@@ -788,6 +913,7 @@ fn read_nvidia_vram_processes() -> Option<Vec<VramProcessInfo>> {
     Some(list)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn drm_bytes(raw: &str) -> Option<u64> {
     let mut fields = raw.split_whitespace();
     let amount = fields.next()?.parse::<u64>().ok()?;
@@ -804,6 +930,7 @@ fn drm_bytes(raw: &str) -> Option<u64> {
     Some(amount.saturating_mul(unit))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_fdinfo_vram_bytes(text: &str) -> (Option<String>, u64) {
     let mut allocated = None;
     let mut legacy = None;
@@ -824,6 +951,7 @@ pub fn parse_fdinfo_vram_bytes(text: &str) -> (Option<String>, u64) {
     (client, allocated.or(legacy).unwrap_or_default())
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_amd_vram_fdinfo(proc_root: &Path) -> Vec<VramProcessInfo> {
     let mut usage: HashMap<u32, u64> = HashMap::new();
     let entries = match fs::read_dir(proc_root) {
@@ -895,6 +1023,7 @@ pub fn read_amd_vram_fdinfo(proc_root: &Path) -> Vec<VramProcessInfo> {
     list
 }
 
+#[cfg(target_os = "linux")]
 pub fn resolve_proc_name(proc_dir: &Path) -> String {
     let comm = fs::read_to_string(proc_dir.join("comm"))
         .map(|s| s.trim().to_string())
@@ -928,6 +1057,16 @@ pub fn resolve_proc_name(proc_dir: &Path) -> String {
     }
 
     comm
+}
+
+#[cfg(target_os = "linux")]
+fn process_name_by_pid(pid: u32) -> String {
+    resolve_proc_name(&Path::new("/proc").join(pid.to_string()))
+}
+
+#[cfg(target_os = "windows")]
+fn process_name_by_pid(pid: u32) -> String {
+    windows::process_name(pid)
 }
 
 pub fn normalize_sensor_label(raw_label: &str) -> Option<(String, String)> {
@@ -1052,6 +1191,7 @@ pub struct ProcessDetails {
     pub memory_bytes: Option<u64>,
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_process_details(pid: u32) -> ProcessDetails {
     let cmd_path = format!("/proc/{pid}/cmdline");
     let cmdline = fs::read(&cmd_path)
@@ -1094,6 +1234,12 @@ pub fn read_process_details(pid: u32) -> ProcessDetails {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn read_process_details(pid: u32) -> ProcessDetails {
+    windows::read_process_details(pid)
+}
+
+#[cfg(target_os = "linux")]
 pub fn send_process_signal(pid: u32, force_kill: bool) -> Result<(), String> {
     let sig = if force_kill { "-KILL" } else { "-TERM" };
     let out = Command::new("kill")
@@ -1112,9 +1258,25 @@ pub fn send_process_signal(pid: u32, force_kill: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn send_process_signal(pid: u32, force_kill: bool) -> Result<(), String> {
+    windows::send_process_signal(pid, force_kill)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_collector_has_core_metrics() {
+        let mut collector = Collector::new(ProcessData::CpuRam);
+        let snapshot = collector.collect(ProcessData::CpuRam);
+        assert!(!snapshot.cpu_per_core.is_empty());
+        assert!(snapshot.ram_total > 0);
+        assert!(!snapshot.disks.is_empty());
+        assert!(!snapshot.processes.is_empty());
+    }
 
     #[test]
     fn nvidia_process_query_stays_enabled_when_telemetry_is_missing() {
@@ -1213,6 +1375,7 @@ mod tests {
         assert_eq!(bytes2, 512 * 1024 * 1024);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_read_amd_vram_fdinfo_deduplicates_client_id() {
         let tmp = std::env::temp_dir().join(format!("sd_fdinfo_test_{}", std::process::id()));
@@ -1275,6 +1438,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_resolve_proc_name_expands_truncated_comm() {
         let tmp = std::env::temp_dir().join(format!("sd_proc_name_test_{}", std::process::id()));

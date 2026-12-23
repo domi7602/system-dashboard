@@ -1,6 +1,14 @@
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
 
+#[cfg(target_os = "windows")]
+use windows::{
+    core::PCWSTR,
+    Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS},
+};
+
 use super::{ViewSettings, PROFILES, VIEW_SETTINGS_KEY};
+#[cfg(target_os = "windows")]
+use std::os::windows::ffi::OsStrExt;
 
 impl ViewSettings {
     fn decode(raw: &str) -> Self {
@@ -27,11 +35,7 @@ pub(super) struct Preferences {
 
 impl Preferences {
     pub fn load() -> (Self, ViewSettings) {
-        let path = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .map(|dir| dir.join("system-dashboard/app.ron"));
+        let path = preferences_path();
         let values = path
             .as_ref()
             .and_then(|p| fs::read_to_string(p).ok())
@@ -57,8 +61,59 @@ impl Preferences {
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&tmp, encoded)?;
-        fs::rename(tmp, path)
+        replace_file(&tmp, path)
     }
+}
+
+fn preferences_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|dir| dir.join("system-dashboard").join("app.ron"))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .map(|dir| dir.join("system-dashboard").join("app.ron"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> io::Result<()> {
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let replaced = wide(path);
+    let replacement = wide(tmp);
+    // ReplaceFileW ist atomar, sofern Quelle und Ziel auf demselben Volume liegen.
+    let result = unsafe {
+        ReplaceFileW(
+            PCWSTR(replaced.as_ptr()),
+            PCWSTR(replacement.as_ptr()),
+            PCWSTR::null(),
+            REPLACE_FILE_FLAGS(0),
+            None,
+            None,
+        )
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) if !path.exists() => fs::rename(tmp, path),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> io::Result<()> {
+    fs::rename(tmp, path)
 }
 
 #[cfg(test)]
@@ -88,5 +143,40 @@ mod tests {
         assert_eq!((v.interval_secs, v.history_minutes), (1., 1));
         assert!(v.theme == ThemeKind::Nord);
         assert!(ViewSettings::default().theme == ThemeKind::Graphite);
+    }
+
+    #[test]
+    fn settings_can_be_stored_twice() {
+        let dir = std::env::temp_dir().join(format!("sd_preferences_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("system-dashboard").join("app.ron");
+        let mut preferences = Preferences {
+            path: Some(path.clone()),
+            values: BTreeMap::new(),
+        };
+        let mut settings = ViewSettings::default();
+        preferences.store(&settings).unwrap();
+        settings.theme = ThemeKind::Nord;
+        preferences.store(&settings).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let values: BTreeMap<String, String> = ron::from_str(&raw).unwrap();
+        assert!(ViewSettings::decode(&values[VIEW_SETTINGS_KEY]) == settings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_preferences_use_appdata() {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            assert_eq!(
+                preferences_path(),
+                Some(
+                    PathBuf::from(appdata)
+                        .join("system-dashboard")
+                        .join("app.ron")
+                )
+            );
+        }
     }
 }
