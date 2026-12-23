@@ -1,6 +1,6 @@
 # Maintainer: Dominik <domi7602@users.noreply.github.com>
 pkgname=system-dashboard-git
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Ressourcenschonendes Live-Dashboard für Linux (Rust, egui)"
 arch=('x86_64')

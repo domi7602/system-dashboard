@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Match tag to Cargo version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Cargo-Version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          version_core="${tag%%+*}"
+          if [[ "$version_core" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    name: Quality checks (${{ matrix.os }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+
+  windows:
+    name: Windows portable
+    needs: [validate, checks]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Package ZIP
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $name = "system-dashboard_${env:RELEASE_VERSION}_win64_portable"
+          $stage = Join-Path "target/package" $name
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/release/system-dashboard.exe" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item "CHANGELOG.md" $stage
+          Copy-Item "LICENSE" $stage
+          $zip = Join-Path "target/package" "$name.zip"
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: target/package/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux portable
+    needs: [validate, checks]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Package TAR.GZ
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          name="system-dashboard_${RELEASE_VERSION}_linux_x86_64"
+          stage="target/package/$name"
+          install -Dm755 target/release/system-dashboard "$stage/system-dashboard"
+          install -Dm644 README.md "$stage/README.md"
+          install -Dm644 CHANGELOG.md "$stage/CHANGELOG.md"
+          install -Dm644 LICENSE "$stage/LICENSE"
+          install -Dm644 system-dashboard.desktop "$stage/system-dashboard.desktop"
+          install -Dm644 assets/icon.png "$stage/assets/icon.png"
+          tar -C target/package -czf "target/package/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-portable
+          path: target/package/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [validate, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create checksums
+        run: |
+          cd artifacts
+          sha256sum *.zip *.tar.gz > SHA256SUMS
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ needs.validate.outputs.prerelease == 'true' }}

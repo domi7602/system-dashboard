@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Linux System Dashboard
+Name=System Dashboard
 Comment=Live-Dashboard für CPU, RAM, GPU, VRAM, Temperaturen und Prozesse
 Exec=system-dashboard
 TryExec=system-dashboard

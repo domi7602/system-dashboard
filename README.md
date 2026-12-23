@@ -1,8 +1,10 @@
-<p align="center"><img src="assets/icon.png" width="96" alt="Linux System Dashboard"></p>
+<p align="center"><img src="assets/icon.png" width="96" alt="System Dashboard"></p>
 
 <h1 align="center">System Dashboard</h1>
 
 Ein lokaler Systemmonitor in Rust mit egui für Windows, Wayland und X11. Die Oberfläche wird im Arbeitsspeicher gezeichnet. Der Desktop-Compositor kann für das Fenster weiterhin Grafikspeicher verwenden.
+
+Status: Windows x64 und Linux Beta. Portable Pakete und Prüfdateien gibt es unter [Releases](https://github.com/domi7602/system-dashboard/releases); Änderungen stehen im [Changelog](CHANGELOG.md).
 
 ## Bedienung
 
