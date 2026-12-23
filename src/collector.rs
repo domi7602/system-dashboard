@@ -188,7 +188,7 @@ enum GpuSource {
     #[cfg(any(target_os = "linux", test))]
     Drm,
     Nvidia,
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(target_os = "windows")]
     WindowsDxgi,
 }
 
@@ -669,16 +669,20 @@ fn read_disks(disks: &Disks) -> Vec<DiskInfo> {
 
     for disk in disks {
         let fstype = disk.file_system().to_string_lossy().into_owned();
-        let mut mount = disk.mount_point().to_string_lossy().into_owned();
+        let mount = disk.mount_point().to_string_lossy().into_owned();
         #[cfg(target_os = "windows")]
-        if mount.len() > 3 {
-            mount = mount.trim_end_matches('\\').to_string();
-        }
-        let mut device = disk.name().to_string_lossy().into_owned();
+        let mount = if mount.len() > 3 {
+            mount.trim_end_matches('\\').to_string()
+        } else {
+            mount
+        };
+        let device = disk.name().to_string_lossy().into_owned();
         #[cfg(target_os = "windows")]
-        if device.is_empty() {
-            device = mount.clone();
-        }
+        let device = if device.is_empty() {
+            mount.clone()
+        } else {
+            device
+        };
 
         if ignored.contains(&fstype.as_str()) || mount.starts_with("/boot") {
             continue;
